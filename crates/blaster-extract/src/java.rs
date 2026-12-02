@@ -21,10 +21,15 @@
 //!   `@JmsListener(destination = …)` with the payload parameter type;
 //!   `kafkaTemplate.send(topic, payload)` / `convertAndSend(…)` with the
 //!   payload's static type. Topic and route strings may be `static final`
-//!   constants, also from other classes.
+//!   constants, also from other classes;
+//! * gRPC: classes extending `XServiceGrpc.XServiceImplBase` serve the
+//!   service's rpcs, fields / locals of type `XServiceGrpc.X…Stub` are
+//!   clients, and generated getters on proto messages (`req.getUserId()`,
+//!   `getItemsList()`) reference the proto fields.
 
 use crate::emit::Emit;
 use crate::project::Service;
+use crate::proto;
 use crate::symbols::{is_publish, Decls, Sym, SymKind, SymbolTable};
 use crate::util::*;
 use blaster_core::contract::{endpoint_key, topic_key};
@@ -475,6 +480,35 @@ struct TypeCtx {
     field_names: HashSet<String>,
     base_path: String,
     feign: bool,
+    /// gRPC service this class implements (`…ImplBase`)
+    grpc_service: Option<String>,
+    /// field name -> gRPC service of a stub field
+    stubs: HashMap<String, String>,
+}
+
+/// `CartServiceGrpc.CartServiceBlockingStub` -> `CartService`.
+fn stub_service(type_text: &str) -> Option<String> {
+    let (before, after) = type_text.split_once("Grpc.")?;
+    after.ends_with("Stub").then(|| before.rsplit(['.', '<', ' ']).next().unwrap_or(before).to_string())
+}
+
+/// Proto field named by a generated accessor: `getUserId` / `getItemsList` /
+/// `getItemsCount` / `hasAddress` -> `user_id` / `items` / `address`.
+fn accessor_field<'a>(syms: &'a SymbolTable, msg: &str, method: &str) -> Option<&'a str> {
+    let base = ["get", "has", "set", "addAll", "add", "clear", "put", "remove"].iter().find_map(|p| method.strip_prefix(p)).unwrap_or(method);
+    let mut cands = vec![base.to_string()];
+    for suf in ["List", "Count", "Map", "OrBuilder", "Value", "Bytes", "OrDefault", "OrThrow"] {
+        if let Some(b) = base.strip_suffix(suf) {
+            cands.push(b.to_string());
+        }
+    }
+    cands.iter().find_map(|c| proto::field_of(syms, msg, c))
+}
+
+/// Proto message a Java type expression names (`AdRequest`, `Demo.AdRequest`).
+fn proto_msg_of(ctx: &Ctx, ty: Node) -> Option<String> {
+    let simple = ctx.t(ty).rsplit('.').next()?.split('<').next()?.trim().to_string();
+    proto::lookup(ctx.syms?, &proto::proto_message(&simple)).map(str::to_string)
 }
 
 #[derive(Default)]
@@ -500,7 +534,16 @@ pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &
             .and_then(|(_, a)| annotation_values(*a, &["value", "path"], src).into_iter().find_map(|v| ctx.string_value(v, &qn)))
             .unwrap_or_default();
         let feign = anns.iter().any(|(n, _)| n == "FeignClient");
-        let mut tc = TypeCtx { qn: qn.clone(), field_types: HashMap::new(), field_names: HashSet::new(), base_path, feign };
+        let grpc_service = field(d, "superclass")
+            .map(|s| ctx.t(s).trim_start_matches("extends").trim().to_string())
+            .and_then(|s| s.rsplit('.').next().and_then(|l| l.strip_suffix("ImplBase")).map(str::to_string));
+        let mut stubs = HashMap::new();
+        for f in fields_of(d, src) {
+            if let Some(svc) = f.ty.and_then(|t| stub_service(ctx.t(t))) {
+                stubs.insert(f.name.clone(), svc);
+            }
+        }
+        let mut tc = TypeCtx { qn: qn.clone(), field_types: HashMap::new(), field_names: HashSet::new(), base_path, feign, grpc_service, stubs };
         for f in fields_of(d, src) {
             let fq = format!("{qn}.{}", f.name);
             let fid = em.field_span(tid, &fq, line(f.node), end_line(f.node), f.wire.as_deref(), ctx.t(f.node));
@@ -574,6 +617,10 @@ fn analyze_method(
     let mut env: HashMap<String, String> = HashMap::new();
     let mut shadow: HashSet<String> = HashSet::new();
     let mut params: Vec<(Node, Option<String>)> = Vec::new();
+    // variable -> proto message (generated class, not in the repo)
+    let mut proto_env: HashMap<String, String> = HashMap::new();
+    // variable -> gRPC service of a stub
+    let mut stubs: HashMap<String, String> = HashMap::new();
     if let Some(ps) = field(m, "parameters") {
         for p in named_children(ps).into_iter().filter(|p| matches!(p.kind(), "formal_parameter" | "spread_parameter")) {
             let name = field(p, "name").or_else(|| descendants_of_kind(p, "identifier").into_iter().last());
@@ -583,10 +630,17 @@ fn analyze_method(
                 shadow.insert(ctx.t(n).to_string());
                 if let Some(t) = &t {
                     env.insert(ctx.t(n).to_string(), t.clone());
+                } else if let Some(msg) = ty.and_then(|t| proto_msg_of(ctx, t)) {
+                    proto_env.insert(ctx.t(n).to_string(), msg);
                 }
             }
             params.push((p, t));
         }
+    }
+    // gRPC server method of an `…ImplBase` subclass.
+    if let Some(rpc) = tc.grpc_service.as_deref().and_then(|svc| proto::lookup(syms, &proto::grpc_by_service(svc, short))) {
+        let ep = em.contract(NodeKind::Endpoint, &proto::grpc_key(rpc));
+        em.edge(mid, ep, EdgeKind::Exposes);
     }
     let return_type = field(m, "type").and_then(|t| ctx.type_of(t));
 
@@ -759,9 +813,17 @@ fn analyze_method(
             }
             "local_variable_declaration" => {
                 let declared = field(n, "type").and_then(|t| ctx.type_of(t));
+                let proto_msg = field(n, "type").filter(|_| declared.is_none()).and_then(|t| proto_msg_of(ctx, t));
+                let stub = field(n, "type").and_then(|t| stub_service(ctx.t(t)));
                 let mut c = n.walk();
                 for d in n.children_by_field_name("declarator", &mut c) {
                     let Some(name) = field(d, "name") else { continue };
+                    if let Some(msg) = &proto_msg {
+                        proto_env.insert(ctx.t(name).to_string(), msg.clone());
+                    }
+                    if let Some(svc) = &stub {
+                        stubs.insert(ctx.t(name).to_string(), svc.clone());
+                    }
                     let t = declared.clone().or_else(|| field(d, "value").and_then(|v| expr_type(ctx, &env, tc, &shadow, v)));
                     if let Some(t) = t {
                         env.insert(ctx.t(name).to_string(), t);
@@ -781,7 +843,24 @@ fn analyze_method(
                     None => {
                         call(em, &format!("{class}.{name}"));
                     }
+                    Some(obj) if obj.kind() == "identifier" && proto_env.contains_key(ctx.t(obj)) => {
+                        if let Some(fq) = accessor_field(syms, &proto_env[ctx.t(obj)], name) {
+                            let id = proto::proto_id(NodeKind::Field, fq);
+                            em.edge(mid, id, EdgeKind::References);
+                        }
+                    }
                     Some(obj) => {
+                        // gRPC stub call: stub.getAds(request)
+                        let stub_name = match obj.kind() {
+                            "identifier" => Some(ctx.t(obj)),
+                            "field_access" if field(obj, "object").is_some_and(|o| o.kind() == "this") => field(obj, "field").map(|f| ctx.t(f)),
+                            _ => None,
+                        };
+                        let svc = stub_name.and_then(|s| stubs.get(s).or_else(|| if shadow.contains(s) { None } else { tc.stubs.get(s) }));
+                        if let Some(rpc) = svc.and_then(|svc| proto::lookup(syms, &proto::grpc_by_service(svc, name))) {
+                            let ep = em.contract(NodeKind::Endpoint, &proto::grpc_key(rpc));
+                            em.edge(mid, ep, EdgeKind::Requests);
+                        }
                         // A field of this type used as the receiver.
                         let own_field = match obj.kind() {
                             "identifier" if !shadow.contains(ctx.t(obj)) && tc.field_names.contains(ctx.t(obj)) => Some(ctx.t(obj)),

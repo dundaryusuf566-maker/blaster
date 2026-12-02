@@ -8,7 +8,7 @@
 //! those types by wire name and emits `MAPS_TO` edges – the bridges that let a
 //! change in a Go struct field reach a TypeScript component.
 
-use crate::model::{Confidence, Edge, EdgeKind, Node, NodeKind};
+use crate::model::{Confidence, Edge, EdgeKind, Lang, Node, NodeKind};
 use crate::store::{in_of_kind, out_of_kind, GraphStore, ReplaceStats};
 use std::collections::BTreeMap;
 
@@ -30,6 +30,7 @@ pub fn endpoint_key(method: &str, path: &str) -> String {
         .filter(|s| !s.is_empty())
         .map(|s| {
             let is_param = s.starts_with(':')
+                || (s.starts_with('[') && s.ends_with(']')) // Next.js [id], [...slug]
                 || (s.starts_with('{') && s.ends_with('}'))
                 || (s.starts_with("${") && s.ends_with('}'))
                 || (s.starts_with('<') && s.ends_with('>'));
@@ -62,6 +63,11 @@ pub fn match_fields(a: &Node, b: &Node) -> Option<(Confidence, String)> {
         return Some((Confidence::Contract, format!("wire name `{wa}`")));
     }
     if fold_name(wa) == fold_name(wb) && !fold_name(wa).is_empty() {
+        // Protobuf code generators map `user_id` to `userId` / `UserId`
+        // deterministically: that is the contract, not a guess.
+        if a.lang == Lang::Proto || b.lang == Lang::Proto {
+            return Some((Confidence::Contract, format!("protobuf field `{wa}` ~ `{wb}`")));
+        }
         return Some((Confidence::Heuristic, format!("`{wa}` ~ `{wb}` (naming convention)")));
     }
     None
@@ -153,6 +159,7 @@ mod tests {
             ("POST", "/v1/users/{user_id}/orders/"),    // fastapi, openapi, axum
             ("Post", "v1/users/${user.id}/orders"),     // template literal
             ("post", "/v1/users/<int:uid>/orders?x=1"), // flask
+            ("POST", "/v1/users/[uid]/orders"),         // next.js
         ] {
             assert_eq!(endpoint_key(m, p), want, "{m} {p}");
         }

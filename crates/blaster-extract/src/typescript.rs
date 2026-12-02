@@ -5,10 +5,15 @@
 //! fields, function return types (unwrapping `Promise<T>`), local variable
 //! types (annotations, `as T`, calls with known return type, React
 //! `useState<T>()`, typed destructured props), JSX component usage, and HTTP
-//! clients (`fetch`, axios-style `client.get/post`) with their payload type.
+//! clients (`fetch`, axios-style `client.get/post`) with their payload type,
+//! Next.js API routes (`pages/api/**`, `app/**/route.ts`) and gRPC: ts-proto
+//! generated interfaces are attached to their proto message, `new
+//! XServiceClient(…)` instances are clients, `server.addService(X, { rpc:
+//! handler })` registers servers. JavaScript files use the same extractor.
 
 use crate::emit::Emit;
 use crate::project::Service;
+use crate::proto;
 use crate::symbols::{Decls, Sym, SymKind, SymbolTable};
 use crate::util::*;
 use blaster_core::contract::endpoint_key;
@@ -24,6 +29,8 @@ const HTTP_VERBS: &[&str] = &["get", "post", "put", "patch", "delete"];
 struct Ctx<'a> {
     module: String,
     imports: HashMap<String, String>,
+    /// module-level `const c = new CartServiceClient(…)`: variable -> service simple name
+    grpc_clients: HashMap<String, String>,
     src: &'a str,
     syms: Option<&'a SymbolTable>,
 }
@@ -47,7 +54,24 @@ impl<'a> Ctx<'a> {
                 imports.insert(text(local, src).to_string(), format!("{target}#{}", text(name, src)));
             }
         }
-        Ctx { module, imports, src, syms }
+        let mut grpc_clients = HashMap::new();
+        for top in named_children(root).into_iter().map(unwrap_export) {
+            if !matches!(top.kind(), "lexical_declaration" | "variable_declaration") {
+                continue;
+            }
+            for d in named_children(top).into_iter().filter(|d| d.kind() == "variable_declarator") {
+                let (Some(name), Some(value)) = (field(d, "name"), field(d, "value")) else { continue };
+                if value.kind() != "new_expression" {
+                    continue;
+                }
+                let Some(ctor) = field(value, "constructor") else { continue };
+                let cname = text(ctor, src).rsplit('.').next().unwrap_or("");
+                if let Some(svc) = cname.strip_suffix("Client").filter(|s| !s.is_empty()) {
+                    grpc_clients.insert(text(name, src).to_string(), svc.to_string());
+                }
+            }
+        }
+        Ctx { module, imports, grpc_clients, src, syms }
     }
 
     fn t(&self, n: Node) -> &'a str {
@@ -56,6 +80,10 @@ impl<'a> Ctx<'a> {
 
     fn q(&self, name: &str) -> String {
         format!("{}#{name}", self.module)
+    }
+
+    fn rpc(&self, service_simple: &str, method: &str) -> Option<String> {
+        proto::lookup(self.syms?, &proto::grpc_by_service(service_simple, method)).map(str::to_string)
     }
 
     /// Resolve an identifier to a qualified name (imports first, then this module).
@@ -169,15 +197,119 @@ pub fn declare(svc: &Service, file: &str, root: Node, src: &str) -> Decls {
 
 // ---------------------------------------------------------------- pass 2
 
+/// HTTP routes a Next.js file serves: `pages/api/a/[id].ts` (default export,
+/// methods from `case 'GET'` / `=== 'POST'`) and `app/a/route.ts` (exported
+/// `GET` / `POST` functions). Returns (method, path, handler name).
+fn next_routes(ctx: &Ctx, rel: &str, root: Node) -> Vec<(String, String, String)> {
+    const VERBS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE"];
+    let rel = rel.strip_prefix("src/").unwrap_or(rel);
+    let mut out = Vec::new();
+    if let Some(rest) = rel.strip_prefix("pages/api/") {
+        let route = strip_ext(rest);
+        let route = route.strip_suffix("/index").or_else(|| (route == "index").then_some("")).unwrap_or(route);
+        let path = if route.is_empty() { "/api".to_string() } else { format!("/api/{route}") };
+        // default export: `export default handler` / `export default function handler`
+        let mut handler = None;
+        for top in named_children(root).into_iter().filter(|n| n.kind() == "export_statement") {
+            if !children(top).iter().any(|c| c.kind() == "default") {
+                continue;
+            }
+            handler = match field(top, "declaration").or_else(|| field(top, "value")) {
+                Some(d) if d.kind() == "identifier" => Some(ctx.t(d).to_string()),
+                // export default withMiddleware(handler)
+                Some(d) if d.kind() == "call_expression" => {
+                    field(d, "arguments").and_then(|a| named_children(a).into_iter().find(|x| x.kind() == "identifier")).map(|x| ctx.t(x).to_string())
+                }
+                Some(d) => field(d, "name").map(|n| ctx.t(n).to_string()),
+                None => None,
+            };
+        }
+        let Some(handler) = handler else { return out };
+        let mut verbs: Vec<String> = Vec::new();
+        walk(root, &mut |n| {
+            if n.kind() == "string" {
+                let v = unquote(ctx.t(n));
+                let in_check = n.parent().is_some_and(|p| p.kind() == "switch_case" || (p.kind() == "binary_expression" && ctx.t(p).contains("method")));
+                if in_check && VERBS.contains(&v) && !verbs.iter().any(|x| x == v) {
+                    verbs.push(v.to_string());
+                }
+            }
+            true
+        });
+        if verbs.is_empty() {
+            verbs.push("GET".into());
+        }
+        out.extend(verbs.into_iter().map(|v| (v, path.clone(), handler.clone())));
+    } else if let Some(dir) = rel.strip_prefix("app/").and_then(|r| r.strip_suffix(&format!("/route.{}", r.rsplit('.').next().unwrap_or("")))) {
+        let path: Vec<&str> = dir.split('/').filter(|s| !(s.starts_with('(') && s.ends_with(')'))).collect();
+        let path = format!("/{}", path.join("/"));
+        for top in named_children(root).into_iter().map(unwrap_export) {
+            let name = match top.kind() {
+                "function_declaration" => field(top, "name").map(|n| ctx.t(n)),
+                "lexical_declaration" => named_children(top).into_iter().find_map(|d| field(d, "name")).map(|n| ctx.t(n)),
+                _ => None,
+            };
+            if let Some(v) = name.filter(|v| VERBS.contains(v)) {
+                out.push((v.to_string(), path.clone(), v.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// `server.addService(PaymentServiceService, { charge: chargeHandler })` and
+/// `server.addService(pkg.oteldemo.PaymentService.service, { … })`:
+/// (rpc, handler name) pairs.
+fn grpc_registrations(ctx: &Ctx, root: Node) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for call in descendants_of_kind(root, "call_expression") {
+        let Some(func) = field(call, "function").filter(|f| f.kind() == "member_expression") else { continue };
+        if field(func, "property").map(|p| ctx.t(p)) != Some("addService") {
+            continue;
+        }
+        let args: Vec<Node> = field(call, "arguments").map(named_children).unwrap_or_default();
+        let (Some(def), Some(impls)) = (args.first(), args.get(1).filter(|o| o.kind() == "object")) else { continue };
+        // Candidate service names from the definition expression.
+        let mut cands: Vec<String> = Vec::new();
+        for seg in ctx.t(*def).split('.') {
+            cands.push(seg.to_string());
+            if let Some(s) = seg.strip_suffix("Service").filter(|s| s.ends_with("Service")) {
+                cands.push(s.to_string()); // ts-proto: PaymentServiceService
+            }
+        }
+        for p in named_children(*impls) {
+            let (key, value) = match p.kind() {
+                "pair" => match (field(p, "key"), field(p, "value")) {
+                    (Some(k), Some(v)) if v.kind() == "identifier" => (unquote(ctx.t(k)).to_string(), ctx.t(v).to_string()),
+                    _ => continue,
+                },
+                "shorthand_property_identifier" => (ctx.t(p).to_string(), ctx.t(p).to_string()),
+                _ => continue,
+            };
+            if let Some(rpc) = cands.iter().find_map(|c| ctx.rpc(c, &key)) {
+                out.push((rpc, value));
+            }
+        }
+    }
+    out
+}
+
 pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &str) -> FileFragment {
     let ctx = Ctx::new(svc, file, root, src, Some(syms));
     let mut em = Emit::new(&svc.name, Lang::TypeScript, file);
+    let generated = src.get(..src.len().min(600)).is_some_and(|h| h.contains("protoc-gen-ts_proto") || h.contains("protoc-gen-ts"));
     for top in named_children(root).into_iter().map(unwrap_export) {
         match top.kind() {
             "interface_declaration" | "type_alias_declaration" | "class_declaration" | "enum_declaration" => {
                 let Some(name) = field(top, "name") else { continue };
                 let q = ctx.q(ctx.t(name));
                 let tid = em.def(NodeKind::Type, &q, line(top), end_line(top), ctx.t(top));
+                if generated && top.kind() == "interface_declaration" {
+                    if let Some(msg) = proto::lookup(syms, &proto::proto_message(ctx.t(name))) {
+                        let c = em.contract(NodeKind::Endpoint, &proto::proto_key(msg));
+                        em.edge_c(c, tid, EdgeKind::Payload, Confidence::Exact, Some(format!("generated from message {msg}")));
+                    }
+                }
                 let body = field(top, "body").or_else(|| field(top, "value").filter(|v| v.kind() == "object_type"));
                 let Some(body) = body else { continue };
                 for m in member_list(body) {
@@ -218,6 +350,22 @@ pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &
                 }
             }
             _ => {}
+        }
+    }
+    for (method, path, handler) in next_routes(&ctx, svc.rel(file), root) {
+        let ep = em.contract(NodeKind::Endpoint, &endpoint_key(&method, &path));
+        let hq = ctx.q(&handler);
+        if ctx.is(&hq, &[SymKind::Function]) {
+            let hid = em.id(NodeKind::Function, &hq);
+            em.edge(hid, ep, EdgeKind::Exposes);
+        }
+    }
+    for (rpc, handler) in grpc_registrations(&ctx, root) {
+        let hq = ctx.resolve(&handler);
+        if ctx.is(&hq, &[SymKind::Function]) {
+            let ep = em.contract(NodeKind::Endpoint, &proto::grpc_key(&rpc));
+            let hid = em.id(NodeKind::Function, &hq);
+            em.edge(hid, ep, EdgeKind::Exposes);
         }
     }
     em.done()
@@ -359,7 +507,11 @@ fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, class: 
                     "member_expression" => {
                         let (Some(obj), Some(prop)) = (field(func, "object"), field(func, "property")) else { continue };
                         let pname = ctx.t(prop);
-                        if obj.kind() == "identifier" || obj.kind() == "this" {
+                        if let Some(rpc) = (obj.kind() == "identifier").then(|| ctx.grpc_clients.get(ctx.t(obj))).flatten().and_then(|svc| ctx.rpc(svc, pname))
+                        {
+                            let ep = em.contract(NodeKind::Endpoint, &proto::grpc_key(&rpc));
+                            em.edge(fid, ep, EdgeKind::Requests);
+                        } else if obj.kind() == "identifier" || obj.kind() == "this" {
                             if let Some(t) = env.get(ctx.t(obj)) {
                                 let mq = format!("{t}.{pname}");
                                 if syms.is_callable(&mq) {

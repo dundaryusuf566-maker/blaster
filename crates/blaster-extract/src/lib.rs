@@ -1,6 +1,7 @@
 //! # blaster-extract
 //!
-//! tree-sitter extractors (Go, TypeScript/TSX, Python, Rust, Java) turning source files into
+//! tree-sitter extractors (Go, TypeScript/TSX/JavaScript, Python, Rust, Java) and a
+//! protobuf contract parser turning source files into
 //! [`blaster_core::FileFragment`]s, in two passes per service:
 //!
 //! 1. **declare** – cheap scan of a file's declarations (types and their
@@ -17,6 +18,7 @@ mod emit;
 mod go;
 mod java;
 pub mod project;
+pub mod proto;
 mod python;
 mod rust_lang;
 pub mod symbols;
@@ -30,6 +32,14 @@ use blaster_core::store::FileFragment;
 use symbols::{Decls, SymbolTable};
 use tree_sitter::{Language, Parser, Tree};
 
+/// Language of a path, by extension (including `.proto`, which has no grammar).
+pub fn lang_of_path(path: &str) -> Option<Lang> {
+    if path.ends_with(".proto") {
+        return Some(Lang::Proto);
+    }
+    lang_for_path(path).map(|(l, _)| l)
+}
+
 /// Language and grammar for a path, by extension.
 pub fn lang_for_path(path: &str) -> Option<(Lang, Language)> {
     if path.ends_with(".d.ts") {
@@ -39,6 +49,8 @@ pub fn lang_for_path(path: &str) -> Option<(Lang, Language)> {
         "go" => (Lang::Go, tree_sitter_go::LANGUAGE.into()),
         "ts" | "mts" | "cts" => (Lang::TypeScript, tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
         "tsx" => (Lang::TypeScript, tree_sitter_typescript::LANGUAGE_TSX.into()),
+        // JavaScript is parsed with the TSX grammar (a superset for our purposes).
+        "js" | "jsx" | "mjs" | "cjs" => (Lang::TypeScript, tree_sitter_typescript::LANGUAGE_TSX.into()),
         "py" => (Lang::Python, tree_sitter_python::LANGUAGE.into()),
         "rs" => (Lang::Rust, tree_sitter_rust::LANGUAGE.into()),
         "java" => (Lang::Java, tree_sitter_java::LANGUAGE.into()),
@@ -55,6 +67,9 @@ pub fn parse(path: &str, src: &str) -> Option<Tree> {
 
 /// Declarations of one file (pass 1).
 pub fn declare_file(svc: &Service, file: &str, src: &str) -> Decls {
+    if svc.lang == Lang::Proto {
+        return proto::declare(src);
+    }
     let Some(tree) = parse(file, src) else { return vec![] };
     let root = tree.root_node();
     match svc.lang {
@@ -69,6 +84,9 @@ pub fn declare_file(svc: &Service, file: &str, src: &str) -> Decls {
 
 /// Graph fragment of one file (pass 2).
 pub fn extract_file(svc: &Service, syms: &SymbolTable, file: &str, src: &str) -> FileFragment {
+    if svc.lang == Lang::Proto {
+        return proto::extract(file, src);
+    }
     let Some(tree) = parse(file, src) else {
         return FileFragment { file: file.to_string(), ..Default::default() };
     };

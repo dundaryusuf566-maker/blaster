@@ -47,7 +47,7 @@ blaster diff origin/main            # Markdown report of what the branch breaks
 blaster diff origin/main --fail-on-untouched   # exit 1 if a must-change symbol is not in the diff
 ```
 
-In GitHub Actions, `uses: <owner>/blaster@v0.1.0` posts the same report as a
+In GitHub Actions, `uses: dundaryusuf566-maker/blaster@v0.1.0` posts the same report as a
 PR comment (see `action.yml`).
 
 ## 5. Open the graph in Neo4j tools

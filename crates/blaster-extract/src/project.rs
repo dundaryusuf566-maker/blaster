@@ -1,7 +1,8 @@
 //! Service discovery and two-pass (declare → extract) indexing of a repo.
 
-use crate::symbols::SymbolTable;
-use crate::{declare_file, extract_file, lang_for_path};
+use crate::proto::PROTO_SERVICE;
+use crate::symbols::{Decls, SymbolTable};
+use crate::{declare_file, extract_file, lang_of_path};
 use blaster_core::model::Lang;
 use blaster_core::store::FileFragment;
 use std::collections::BTreeMap;
@@ -62,6 +63,13 @@ pub fn discover_services(repo: &Path) -> std::io::Result<Vec<Service>> {
     })?;
     // Deepest root first so nested services win.
     out.sort_by(|a, b| b.root.len().cmp(&a.root.len()).then(a.root.cmp(&b.root)));
+    // `.proto` files are contracts shared by every service: one pseudo-service
+    // owns them wherever they are (see `Indexer::service_of`).
+    let mut files = Vec::new();
+    visit_files(repo, repo, &mut files)?;
+    if files.iter().any(|f| f.ends_with(".proto")) {
+        out.push(Service { name: PROTO_SERVICE.to_string(), lang: Lang::Proto, root: String::new(), go_module: None });
+    }
     Ok(out)
 }
 
@@ -126,7 +134,7 @@ impl Indexer {
         visit_files(root, root, &mut files)?;
         for rel in files {
             if let Some(si) = ix.service_of(&rel) {
-                if lang_for_path(&rel).map(|(l, _)| l) == Some(ix.services[si].lang) {
+                if lang_of_path(&rel) == Some(ix.services[si].lang) {
                     match read_source(&root.join(&rel)) {
                         Ok(src) => {
                             ix.sources.insert(rel, (si, src));
@@ -141,9 +149,25 @@ impl Indexer {
             let (si, src) = &ix.sources[&f];
             let decls = declare_file(&ix.services[*si], &f, src);
             let si = *si;
-            ix.symbols[si].replace_file(&f, decls);
+            ix.declare(si, &f, decls);
         }
         Ok(ix)
+    }
+
+    /// Record a file's declarations. Proto declarations are contracts every
+    /// service resolves against, so they go into every table. Returns whether
+    /// anything changed.
+    fn declare(&mut self, si: usize, file: &str, decls: Decls) -> bool {
+        if self.services[si].lang == Lang::Proto {
+            let foreign = crate::proto::for_code_services(&decls);
+            let mut changed = false;
+            for (i, t) in self.symbols.iter_mut().enumerate() {
+                changed |= t.replace_file(file, if i == si { decls.clone() } else { foreign.clone() });
+            }
+            changed
+        } else {
+            self.symbols[si].replace_file(file, decls)
+        }
     }
 
     /// Files found but not indexed, with the reason (too large, not UTF-8, …).
@@ -152,7 +176,10 @@ impl Indexer {
     }
 
     pub fn service_of(&self, file: &str) -> Option<usize> {
-        self.services.iter().position(|s| s.owns(file))
+        if file.ends_with(".proto") {
+            return self.services.iter().position(|s| s.lang == Lang::Proto);
+        }
+        self.services.iter().position(|s| s.lang != Lang::Proto && s.owns(file))
     }
 
     pub fn files(&self) -> impl Iterator<Item = &String> {
@@ -178,7 +205,7 @@ impl Indexer {
     /// the store's diff makes unchanged files free.
     pub fn update(&mut self, file: &str, src: Option<String>) -> Vec<FileFragment> {
         let Some(si) = self.service_of(file) else { return vec![] };
-        if lang_for_path(file).map(|(l, _)| l) != Some(self.services[si].lang) {
+        if lang_of_path(file) != Some(self.services[si].lang) {
             return vec![];
         }
         let decls = match &src {
@@ -193,13 +220,15 @@ impl Indexer {
                 self.sources.remove(file);
             }
         }
-        let decls_changed = self.symbols[si].replace_file(file, decls);
+        let decls_changed = self.declare(si, file, decls);
         let mut out = Vec::new();
         if !self.sources.contains_key(file) {
             out.push(FileFragment { file: file.to_string(), ..Default::default() });
         }
         if decls_changed {
-            let files: Vec<String> = self.sources.iter().filter(|(_, (s, _))| *s == si).map(|(f, _)| f.clone()).collect();
+            // A changed proto contract can change resolution in every service.
+            let all = self.services[si].lang == Lang::Proto;
+            let files: Vec<String> = self.sources.iter().filter(|(_, (s, _))| all || *s == si).map(|(f, _)| f.clone()).collect();
             out.extend(files.iter().filter_map(|f| self.extract(f)));
         } else if let Some(f) = self.extract(file) {
             out.push(f);
@@ -224,7 +253,7 @@ fn visit_files(repo: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Resul
             if !SKIP_DIRS.contains(&name.as_str()) && !name.starts_with('.') {
                 visit_files(repo, &p, out)?;
             }
-        } else if lang_for_path(&name).is_some() {
+        } else if lang_of_path(&name).is_some() {
             out.push(p.strip_prefix(repo).unwrap_or(&p).to_string_lossy().replace('\\', "/"));
         }
     }

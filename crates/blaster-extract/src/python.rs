@@ -5,17 +5,27 @@
 //! pydantic-style annotated fields), function return annotations, local
 //! variable types (annotations, constructor calls, calls with known return
 //! type), message subscribe / publish with string-constant topics, and
-//! deserialisation sites (`T(**json.loads(...))`, `T.model_validate_json(...)`).
+//! deserialisation sites (`T(**json.loads(...))`, `T.model_validate_json(...)`),
+//! HTTP servers (FastAPI `@app.get(…)`, Flask `@app.route(…, methods=…)`) with
+//! their `response_model` / return type / body parameter as payload, HTTP
+//! clients (`requests`, `httpx`, sessions, Locust `self.client`) with f-string
+//! and concatenated URLs, and gRPC (`class S(pb2_grpc.XServicer)` servers,
+//! `stub.Method(pb2.Request(…))` clients, field access on proto messages).
 
 use crate::emit::Emit;
 use crate::project::Service;
+use crate::proto;
 use crate::symbols::{is_publish, is_subscribe, Decls, Sym, SymKind, SymbolTable};
 use crate::util::*;
-use blaster_core::contract::topic_key;
+use blaster_core::contract::{endpoint_key, topic_key};
 use blaster_core::model::{Confidence, EdgeKind, Lang, NodeId, NodeKind};
 use blaster_core::store::FileFragment;
 use std::collections::{BTreeSet, HashMap};
 use tree_sitter::Node;
+
+const HTTP_VERBS: &[&str] = &["get", "post", "put", "patch", "delete"];
+/// Receivers whose `.get/.post(…)` are HTTP requests (last attribute segment).
+const HTTP_CLIENTS: &[&str] = &["requests", "httpx", "client", "session", "http", "api", "async_client", "aclient"];
 
 const DECODE_CLASSMETHODS: &[&str] = &["model_validate", "model_validate_json", "parse_obj", "parse_raw", "from_dict", "from_json"];
 
@@ -110,10 +120,55 @@ impl<'a> Ctx<'a> {
 
     fn string_value(&self, n: Node) -> Option<String> {
         match n.kind() {
-            "string" => Some(unquote(self.t(n).trim_start_matches(['b', 'r', 'f'])).to_string()),
+            "string" if !descendants_of_kind(n, "interpolation").is_empty() => None,
+            "string" => Some(unquote(self.t(n).trim_start_matches(['b', 'r', 'f', 'B', 'R', 'F'])).to_string()),
             "identifier" => self.syms?.const_str(&self.resolve(self.t(n))).map(str::to_string),
             _ => None,
         }
+    }
+
+    /// URL path of an expression: literal, constant, f-string or `+`
+    /// concatenation. Unknown parts become `{p}`; a leading unknown part (a
+    /// base URL) and any scheme + host are dropped.
+    fn url_value(&self, n: Node) -> Option<String> {
+        fn pieces<'t>(ctx: &Ctx, n: Node<'t>, out: &mut Vec<Option<String>>) {
+            match n.kind() {
+                "binary_operator" if children(n).iter().any(|c| c.kind() == "+") => {
+                    if let (Some(l), Some(r)) = (field(n, "left"), field(n, "right")) {
+                        pieces(ctx, l, out);
+                        pieces(ctx, r, out);
+                    }
+                }
+                "string" if !descendants_of_kind(n, "interpolation").is_empty() => {
+                    for c in named_children(n) {
+                        match c.kind() {
+                            "string_content" => out.push(Some(ctx.t(c).to_string())),
+                            "interpolation" => out.push(None),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => out.push(ctx.string_value(n)),
+            }
+        }
+        let mut ps = Vec::new();
+        pieces(self, n, &mut ps);
+        if !ps.iter().any(|p| p.is_some()) {
+            return None;
+        }
+        let mut out = String::new();
+        for (i, p) in ps.into_iter().enumerate() {
+            match p {
+                Some(s) => out.push_str(&s),
+                None if i == 0 => {}
+                None => out.push_str("{p}"),
+            }
+        }
+        if let Some(i) = out.find("://") {
+            let after = &out[i + 3..];
+            out = after.find('/').map(|j| after[j..].to_string()).unwrap_or_else(|| "/".into());
+        }
+        out.starts_with('/').then_some(out)
     }
 }
 
@@ -198,17 +253,90 @@ struct FnInfo {
     constructs: Vec<(String, String)>,
 }
 
+/// HTTP routes declared by decorators on a function: FastAPI
+/// `@app.get("/p", response_model=T)` and Flask `@app.route("/p", methods=[…])`.
+/// Returns (method, path, explicit response model).
+fn decorator_routes(ctx: &Ctx, def: Node) -> Vec<(String, String, Option<String>)> {
+    let mut out = Vec::new();
+    if def.kind() != "decorated_definition" {
+        return out;
+    }
+    for d in named_children(def).into_iter().filter(|d| d.kind() == "decorator") {
+        let Some(call) = named_children(d).into_iter().find(|c| c.kind() == "call") else { continue };
+        let Some(func) = field(call, "function").filter(|f| f.kind() == "attribute") else { continue };
+        let verb = field(func, "attribute").map(|a| ctx.t(a)).unwrap_or("");
+        let args: Vec<Node> = field(call, "arguments").map(named_children).unwrap_or_default();
+        let Some(path) = args.first().and_then(|a| ctx.string_value(*a)) else { continue };
+        let kw = |k: &str| {
+            args.iter().filter(|a| a.kind() == "keyword_argument").find(|a| field(**a, "name").is_some_and(|n| ctx.t(n) == k)).and_then(|a| field(*a, "value"))
+        };
+        let model = kw("response_model").and_then(|v| ctx.known_type(v));
+        if HTTP_VERBS.contains(&verb) {
+            out.push((verb.to_ascii_uppercase(), path, model));
+        } else if verb == "route" || verb == "api_route" {
+            let methods: Vec<String> = kw("methods")
+                .map(|l| named_children(l).into_iter().filter_map(|m| ctx.string_value(m)).map(|m| m.to_ascii_uppercase()).collect())
+                .unwrap_or_default();
+            let methods = if methods.is_empty() { vec!["GET".to_string()] } else { methods };
+            out.extend(methods.into_iter().map(|m| (m, path.clone(), model.clone())));
+        }
+    }
+    out
+}
+
+/// Payload types of a route handler: explicit model, return annotation, and
+/// annotated body parameters that are known types.
+fn handler_payloads(ctx: &Ctx, f: Node, model: Option<String>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    if let Some(m) = model {
+        out.push((m.clone(), format!("response_model={}", m.rsplit('.').next().unwrap_or(&m))));
+    } else if let Some(t) = field(f, "return_type").and_then(|r| ctx.known_type(r)) {
+        out.push((t.clone(), format!("returns {}", t.rsplit('.').next().unwrap_or(&t))));
+    }
+    if let Some(ps) = field(f, "parameters") {
+        for p in named_children(ps).into_iter().filter(|p| matches!(p.kind(), "typed_parameter" | "typed_default_parameter")) {
+            if let Some(t) = field(p, "type").and_then(|t| ctx.known_type(t)) {
+                out.push((t.clone(), format!("body: {}", t.rsplit('.').next().unwrap_or(&t))));
+            }
+        }
+    }
+    out
+}
+
+/// gRPC service of a servicer class: `class S(demo_pb2_grpc.CartServiceServicer)`.
+fn servicer_of<'a>(ctx: &Ctx<'a>, class: Node) -> Option<&'a str> {
+    let bases = field(class, "superclasses")?;
+    named_children(bases).into_iter().find_map(|b| ctx.t(b).rsplit('.').next().and_then(|n| n.strip_suffix("Servicer")).filter(|s| !s.is_empty()))
+}
+
 pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &str) -> FileFragment {
     let ctx = Ctx::new(svc, file, root, src, Some(syms));
     let mut em = Emit::new(&svc.name, Lang::Python, file);
     let mut infos: Vec<(String, FnInfo)> = Vec::new();
 
-    for top in named_children(root).into_iter().map(unwrap_decorated) {
+    for decorated in named_children(root) {
+        let top = unwrap_decorated(decorated);
+        // HTTP routes on top-level functions.
+        if top.kind() == "function_definition" {
+            if let Some(name) = field(top, "name") {
+                let q = ctx.q(ctx.t(name));
+                for (method, path, model) in decorator_routes(&ctx, decorated) {
+                    let ep = em.contract(NodeKind::Endpoint, &endpoint_key(&method, &path));
+                    let hid = em.id(NodeKind::Function, &q);
+                    em.edge(hid, ep, EdgeKind::Exposes);
+                    for (t, ev) in handler_payloads(&ctx, top, model) {
+                        let tid = em.id(NodeKind::Type, &t);
+                        em.edge_c(ep, tid, EdgeKind::Payload, Confidence::Contract, Some(ev));
+                    }
+                }
+            }
+        }
         match top.kind() {
             "class_definition" => {
                 let (Some(name), Some(body)) = (field(top, "name"), field(top, "body")) else { continue };
                 let q = ctx.q(ctx.t(name));
                 let tid = em.def(NodeKind::Type, &q, line(top), end_line(top), ctx.t(top));
+                let grpc_service = servicer_of(&ctx, top);
                 for (f, a) in class_fields(body, src) {
                     let fid = em.field(tid, &format!("{q}.{f}"), line(a), None, ctx.t(a));
                     if let Some(t) = field(a, "type").and_then(|t| ctx.known_type(t)) {
@@ -220,7 +348,14 @@ pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &
                     let Some(mn) = field(m, "name") else { continue };
                     let mq = format!("{q}.{}", ctx.t(mn));
                     let mid = em.def(NodeKind::Method, &mq, line(m), end_line(m), ctx.t(m));
-                    let info = analyze_fn(&ctx, &mut em, m, mid, &mq, Some(&q));
+                    // gRPC servicer method: exposes the rpc; `request` is the proto request message.
+                    let rpc = grpc_service.and_then(|s| proto::lookup(syms, &proto::grpc_by_service(s, ctx.t(mn)))).map(str::to_string);
+                    let request = rpc.as_ref().and_then(|r| proto::lookup(syms, &proto::grpc_request(r))).map(str::to_string);
+                    if let Some(rpc) = &rpc {
+                        let ep = em.contract(NodeKind::Endpoint, &proto::grpc_key(rpc));
+                        em.edge(mid, ep, EdgeKind::Exposes);
+                    }
+                    let info = analyze_fn(&ctx, &mut em, m, mid, &mq, Some(&q), request.as_deref());
                     infos.push((mq, info));
                 }
             }
@@ -228,7 +363,7 @@ pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &
                 let Some(name) = field(top, "name") else { continue };
                 let q = ctx.q(ctx.t(name));
                 let fid = em.def(NodeKind::Function, &q, line(top), end_line(top), ctx.t(top));
-                let info = analyze_fn(&ctx, &mut em, top, fid, &q, None);
+                let info = analyze_fn(&ctx, &mut em, top, fid, &q, None, None);
                 infos.push((q, info));
             }
             _ => {}
@@ -270,13 +405,28 @@ fn is_callee(n: Node) -> bool {
     n.parent().is_some_and(|p| p.kind() == "call" && field(p, "function").is_some_and(|f| f.id() == n.id()))
 }
 
-fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, class: Option<&str>) -> FnInfo {
+fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, class: Option<&str>, grpc_request: Option<&str>) -> FnInfo {
     let syms = ctx.syms.expect("extract pass");
     let mut info = FnInfo { id: Some(fid), ..Default::default() };
     let mut env: HashMap<String, String> = HashMap::new();
+    // variable -> proto message (its fields are proto nodes)
+    let mut proto_env: HashMap<String, String> = HashMap::new();
     if let Some(c) = class {
         env.insert("self".into(), c.to_string());
     }
+    if let Some(req) = grpc_request {
+        // def Method(self, request, context): the second parameter
+        let names: Vec<Node> = field(f, "parameters").map(named_children).unwrap_or_default();
+        if let Some(p) = names.get(1).filter(|p| p.kind() == "identifier") {
+            proto_env.insert(ctx.t(*p).to_string(), req.to_string());
+        }
+    }
+    let proto_ref = |em: &mut Emit, msg: &str, name: &str| {
+        if let Some(fq) = proto::field_of(syms, msg, name) {
+            let id = proto::proto_id(NodeKind::Field, fq);
+            em.edge(fid, id, EdgeKind::References);
+        }
+    };
     if let Some(ps) = field(f, "parameters") {
         for p in named_children(ps) {
             if matches!(p.kind(), "typed_parameter" | "typed_default_parameter") {
@@ -361,6 +511,30 @@ fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, class: 
                     "attribute" => {
                         let (Some(obj), Some(attr)) = (field(func, "object"), field(func, "attribute")) else { continue };
                         let m = ctx.t(attr);
+                        // HTTP client: requests.get(url), self.client.post(url), session.put(…)
+                        let receiver = ctx.t(obj).rsplit('.').next().unwrap_or("");
+                        if HTTP_VERBS.contains(&m) && HTTP_CLIENTS.contains(&receiver) {
+                            if let Some(url) = args.first().and_then(|a| ctx.url_value(*a)) {
+                                let ep = em.contract(NodeKind::Endpoint, &endpoint_key(m, &url));
+                                em.edge(fid, ep, EdgeKind::Requests);
+                            }
+                        }
+                        // gRPC stub: stub.GetProduct(demo_pb2.GetProductRequest(id=…))
+                        if let Some(req_call) = args.first().filter(|a| a.kind() == "call") {
+                            let req_name = field(*req_call, "function").map(|f| ctx.t(f).rsplit('.').next().unwrap_or("").to_string()).unwrap_or_default();
+                            if let Some(rpc) = proto::lookup(syms, &proto::grpc_by_method(m, &req_name)) {
+                                let ep = em.contract(NodeKind::Endpoint, &proto::grpc_key(rpc));
+                                em.edge(fid, ep, EdgeKind::Requests);
+                                if let Some(msg) = proto::lookup(syms, &proto::grpc_request(rpc)) {
+                                    let kws: Vec<Node> = field(*req_call, "arguments").map(named_children).unwrap_or_default();
+                                    for kw in kws.into_iter().filter(|a| a.kind() == "keyword_argument") {
+                                        if let Some(k) = field(kw, "name") {
+                                            proto_ref(em, msg, ctx.t(k));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         if obj.kind() == "identifier" {
                             let oq = ctx.resolve(ctx.t(obj));
                             if ctx.kind(&oq) == Some(SymKind::Type) {
@@ -396,7 +570,9 @@ fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, class: 
                     continue;
                 }
                 let (Some(obj), Some(attr)) = (field(n, "object"), field(n, "attribute")) else { continue };
-                if let Some(t) = env.get(ctx.t(obj)) {
+                if let Some(msg) = proto_env.get(ctx.t(obj)) {
+                    proto_ref(em, msg, ctx.t(attr));
+                } else if let Some(t) = env.get(ctx.t(obj)) {
                     if let Some(fq) = syms.field(t, ctx.t(attr)) {
                         let id = em.id(NodeKind::Field, fq);
                         em.edge(fid, id, EdgeKind::References);

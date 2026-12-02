@@ -12,7 +12,7 @@ use crate::emit::Emit;
 use crate::project::Service;
 use crate::symbols::{is_publish, is_subscribe, Decls, Sym, SymKind, SymbolTable};
 use crate::util::*;
-use blaster_core::contract::topic_key;
+use blaster_core::contract::{endpoint_key, topic_key};
 use blaster_core::model::{Confidence, EdgeKind, Lang, NodeId, NodeKind};
 use blaster_core::store::FileFragment;
 use std::collections::{BTreeSet, HashMap};
@@ -167,6 +167,19 @@ fn serde_attr(attrs: &[Node], src: &str, key: &str) -> Option<String> {
     None
 }
 
+/// `#[post("/p")]`, `#[actix_web::get("/p")]`, `#[get("/p", …)]` -> (POST, /p).
+fn route_attr(attr: &str) -> Option<(String, String)> {
+    let inner = attr.trim().strip_prefix("#[")?.strip_suffix(']')?;
+    let (head, rest) = inner.split_once('(')?;
+    let verb = head.rsplit("::").next()?.trim();
+    if !matches!(verb, "get" | "post" | "put" | "patch" | "delete") {
+        return None;
+    }
+    let start = rest.find('"')? + 1;
+    let end = start + rest[start..].find('"')?;
+    Some((verb.to_ascii_uppercase(), rest[start..end].to_string()))
+}
+
 /// Attribute items directly preceding `n` among its siblings.
 fn preceding_attrs<'t>(n: Node<'t>) -> Vec<Node<'t>> {
     let mut v = Vec::new();
@@ -296,6 +309,22 @@ pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &
             ("function_item", Some(name)) => {
                 let q = format!("{}::{name}", ctx.module);
                 let fid = em.def(NodeKind::Function, &q, line(top), end_line(top), ctx.t(top));
+                // actix-web / rocket: #[post("/get-quote")] async fn handler(body: web::Json<T>)
+                for a in preceding_attrs(top) {
+                    if let Some((verb, path)) = route_attr(ctx.t(a)) {
+                        let ep = em.contract(NodeKind::Endpoint, &endpoint_key(&verb, &path));
+                        em.edge(fid, ep, EdgeKind::Exposes);
+                        for ti in descendants_of_kind(field(top, "parameters").unwrap_or(top), "generic_type") {
+                            let base = field(ti, "type").map(|b| ctx.t(b)).unwrap_or("");
+                            if base.ends_with("Json") || base.ends_with("Form") || base.ends_with("Query") {
+                                if let Some(t) = field(ti, "type_arguments").and_then(|ta| named_children(ta).into_iter().find_map(|x| ctx.known_type(x))) {
+                                    let tid = em.id(NodeKind::Type, &t);
+                                    em.edge_c(ep, tid, EdgeKind::Payload, Confidence::Contract, Some(format!("{}: {}", name, ctx.t(ti))));
+                                }
+                            }
+                        }
+                    }
+                }
                 let info = analyze_fn(&ctx, &mut em, top, fid, &q, None);
                 infos.push((q, info));
             }

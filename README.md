@@ -1,5 +1,7 @@
 # Blaster — polyglot semantic blast radius for AI coding agents
 
+[![CI](https://github.com/dundaryusuf566-maker/blaster/actions/workflows/ci.yml/badge.svg)](https://github.com/dundaryusuf566-maker/blaster/actions/workflows/ci.yml)
+
 > *"If I change this Go struct field, which TypeScript component, which
 > Python pipeline and which Java service break?"* — answered as an exact graph
 > path with a confidence score, in microseconds, on the developer's own
@@ -10,8 +12,9 @@ Blaster parses every service of a polyglot codebase into one language-agnostic
 through their **wire contracts** (HTTP routes, topics, JSON/serde/proto field
 names), keeps the graph up to date **incrementally on every file save**, and
 serves **blast-radius queries** to AI agents over MCP. Languages: Go,
-TypeScript/TSX, Python, Rust, Java (Spring, Jackson, Kafka/Rabbit/JMS, Feign,
-JAX-RS). Storage: [Relate by Neo4j](https://relatedb.ai) — the embedded,
+TypeScript / JavaScript, Python, Rust, Java (Spring, Jackson, Kafka/Rabbit/JMS,
+Feign, JAX-RS); contracts: HTTP routes (Next.js, FastAPI, Flask, actix, Spring,
+Go routers), message topics, JSON field names and gRPC / protobuf. Storage: [Relate by Neo4j](https://relatedb.ai) — the embedded,
 in-process graph DB — so the same graph opens in Neo4j Browser, answers Cypher
 and pushes to Neo4j Aura.
 
@@ -266,6 +269,40 @@ cargo run --release -p blaster-cli -- demo crate::reserve::decide --min 0.3
 cargo run --release -p blaster-cli -- bench --files 5000 --edits 2000
 ```
 
+## On a real repository: OpenTelemetry Demo
+
+The synthetic benchmark checks the engine against known answers; a real
+repository checks the extractors. [open-telemetry/opentelemetry-demo](https://github.com/open-telemetry/opentelemetry-demo)
+is a maintained polyglot microservice system whose services talk mostly gRPC
+(`pb/demo.proto`), plus HTTP and Kafka. Shallow clone, 2026-12-02:
+
+| | Blaster before | Blaster now |
+|---|---|---|
+| Services found (19 with code; 13 in supported languages) | 17 | 17 + `proto` |
+| Files indexed / skipped | 200 / 0 | 213 / 0 (adds `.proto`, `.js`) |
+| Cross-language bridges | **0** | **901** |
+| Contracts with a server and a client found | 0 | 16 |
+
+Contracts now linked across services include gRPC `PlaceOrder` (TypeScript
+frontend → Go checkout), `Charge` (Go → JavaScript payment), `GetAds` and
+`ListRecommendations` (TypeScript → Java), `GetProduct` (Go and TypeScript →
+Go), HTTP `POST /get-quote` and `/ship-order` (Go → Rust actix), and the
+Next.js API routes that the Python Locust load generator calls. Changing
+`CartItem.product_id` in the proto reaches the generated Go and ts-proto
+fields, `checkout.prepOrderItems` → `PlaceOrder`, the `PlaceOrder` rpc and
+the frontend gateway that calls it — every hop printed with its evidence.
+
+What it does not see there, honestly: the services written in C#, C++, Ruby,
+Elixir, Kotlin and PHP (cart, accounting, currency, email, flag UI, fraud
+detection, quote), so their rpcs show only one side; and the Kafka topic,
+whose name comes from an environment variable.
+
+Covered by `crates/blaster-extract/tests/grpc_http_features.rs`: a
+from-scratch repository with the same patterns (proto outside every service,
+generated Go and ts-proto code, servers and clients in Go, TypeScript,
+JavaScript, Python and Java, test doubles that must not count as servers,
+Next.js routes behind a wrapper, Locust, a Go HTTP client, actix-web).
+
 ## Limits
 
 Measured, not guessed — these are the next things to fix for very large repos:
@@ -274,7 +311,8 @@ Measured, not guessed — these are the next things to fix for very large repos:
 - **The watcher polls** file metadata (~20 ms per pass over 16k files on Linux). OS file events would make it free.
 - **Parsing is single-threaded** (~7.5 s per million lines). Files are independent, so it parallelises cleanly.
 - **Memory** is about 1.3 GB per million lines with the Relate store; beyond a few million lines, one store per service group is the way.
-- **Contracts** are HTTP routes, topics and JSON field names. gRPC / protobuf, OpenAPI, GraphQL and SQL schemas are not linked yet, and calls through interfaces / dependency injection resolve only to concrete types.
+- **Contracts** are HTTP routes, message topics, JSON field names and gRPC / protobuf. OpenAPI, GraphQL and SQL schemas are not linked yet; topic names computed at run time (environment variables) are not resolved; calls through interfaces / dependency injection resolve only to concrete types.
+- **Languages**: Go, TypeScript / JavaScript, Python, Rust, Java. C#, Kotlin, C++, Ruby and PHP services are invisible (their contracts show one side only).
 - The large-scale ground truth is synthetic (generated with known answers); on real repositories, confidence scores are the honest signal, not a recall number.
 
 ## Roadmap
@@ -290,7 +328,8 @@ Measured, not guessed — these are the next things to fix for very large repos:
 - [x] **Java** (Spring MVC / WebFlux clients, Feign, JAX-RS, Jackson, Kafka / Rabbit / JMS listeners), in the demo and the benchmark
 - [x] **PR mode** (`blaster diff`, GitHub Action with a self-updating comment) and CI on Windows / Linux / macOS
 - [x] **Neo4j**: `:AFFECTS` relationships, documented and tested Cypher, read-only `cypher` MCP tool, Browser / Aura flow
-- [ ] Next: structural vs. behavioural impact classes, nested payload types, protobuf / OpenAPI ingestion, C#, Kotlin
+- [x] **gRPC / protobuf** contracts and generated code; HTTP servers and clients in Go, TypeScript, Python and Java, actix / rocket servers in Rust; checked on the OpenTelemetry Demo
+- [ ] Next: OS file events, parallel parsing, incremental re-linking (see Limits); OpenAPI; C#, Kotlin
 
 ## Layout
 
