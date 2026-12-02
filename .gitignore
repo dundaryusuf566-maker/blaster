@@ -1,0 +1,11 @@
+/target
+*.rl
+/logs
+blaster.zip
+/vendor
+/demo/shopfront
+/demo/*.rl*
+/dist
+/.cargo
+*.env
+.claude/settings.local.json

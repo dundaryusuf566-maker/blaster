@@ -1,0 +1,307 @@
+# Blaster — polyglot semantic blast radius for AI coding agents
+
+> *"If I change this Go struct field, which TypeScript component, which
+> Python pipeline and which Java service break?"* — answered as an exact graph
+> path with a confidence score, in microseconds, on the developer's own
+> machine, in the agent's MCP tools, in Neo4j Browser and on every pull request.
+
+Blaster parses every service of a polyglot codebase into one language-agnostic
+**Code Property Graph (CPG)**, links services across language boundaries
+through their **wire contracts** (HTTP routes, topics, JSON/serde/proto field
+names), keeps the graph up to date **incrementally on every file save**, and
+serves **blast-radius queries** to AI agents over MCP. Languages: Go,
+TypeScript/TSX, Python, Rust, Java (Spring, Jackson, Kafka/Rabbit/JMS, Feign,
+JAX-RS). Storage: [Relate by Neo4j](https://relatedb.ai) — the embedded,
+in-process graph DB — so the same graph opens in Neo4j Browser, answers Cypher
+and pushes to Neo4j Aura.
+
+## Why embedded, and why Neo4j
+
+Re-indexing a call graph on every save needs millisecond writes, so Blaster
+keeps the graph **in-process** in Relate and turns every save into a *minimal
+diff* (typically 1–3 writes) — the graph is current when the agent asks.
+Because Relate speaks Bolt and Cypher, nothing is locked in: `relate serve`
+puts the live store in Neo4j Browser, `relate push` copies it to Aura, and the
+derived `:AFFECTS` relationships make the blast radius a single Cypher query
+([docs/NEO4J.md](docs/NEO4J.md), [docs/CYPHER.md](docs/CYPHER.md)).
+
+## Architecture
+
+```
+ file saved ─► watcher ─► tree-sitter (incremental parse) ─► per-language extractor
+                                                               │  FileFragment
+                                                               ▼
+                         ┌────────────── blaster-core (no deps) ──────────────┐
+                         │ Universal CPG schema   stable FNV-1a node IDs     │
+                         │ GraphStore::replace_file  (minimal diff, self-    │
+                         │                            healing pending edges) │
+                         │ contract linker  (Endpoint/Topic → MAPS_TO)       │
+                         │ blast_radius     (max-confidence best-first)      │
+                         └───────────────────────────────────────────────────┘
+                                   │ GraphStore trait
+                   ┌───────────────┴───────────────┐
+              MemStore (reference)            RelateStore (Cypher + vector)
+                                                   │
+                              MCP server / CLI / web visualisation
+```
+
+### Universal CPG
+
+| Nodes | Edges (A → B means *A depends on B* unless noted) |
+|---|---|
+| `Service` `File` `Function` `Method` `Type` `Field` | `CONTAINS` `CALLS` `REFERENCES` `USES_TYPE` `HAS_FIELD` |
+| `Endpoint`, `Topic` (language-neutral contracts) | `EXPOSES`, `PUBLISHES` (producer → contract) · `REQUESTS`, `SUBSCRIBES` (consumer → contract) · `PAYLOAD` (contract → type) · `MAPS_TO` (field ↔ field, cross-language) |
+
+How a change travels along each edge kind is defined in exactly one place,
+`EdgeKind::propagation()`.
+
+### Honest answers: confidence, not false certainty
+
+Static analysis cannot be exact in the presence of reflection, dynamic
+dispatch or string-built URLs. Every edge therefore carries evidence and a
+confidence class, and every answer carries the **path** that justifies it.
+
+| Class | Weight | Example |
+|---|---|---|
+| `exact` | 1.0 | resolved import / type |
+| `contract` | 0.9 | json tag `total_cents` ↔ serde `rename = "total_cents"` |
+| `heuristic` | 0.6 | `customer_id` ↔ `customerId` |
+| `semantic` | 0.35 | embedding similarity only (vector search) |
+
+Coarse hops ("a field changed, so the whole type is suspect") are additionally
+multiplied by 0.5. Path confidence = product of hops; the engine returns, for
+every reachable node, the single most credible path (Dijkstra on −ln conf),
+deterministically ordered. **PRECISE** = confidence ≥ 0.8.
+
+## Evidence
+
+### Ground truth: `examples/shopfront`
+A 5-service, 5-language monorepo — Go `orders-api`, TypeScript `web`, Python
+`ml-pipeline`, Rust `fulfillment-worker`, Java/Spring `billing-service` —
+connected by REST/JSON and the `orders.created` topic. Expected blast radii were written by hand from the
+source and are enforced in `crates/blaster-core/tests/shopfront.rs`:
+
+| Scenario | Must be PRECISE | Must be absent / coarse |
+|---|---|---|
+| S1: Go `Order.TotalCents` changes | `CreateOrder`, TS `createOrder` + `OrderSummary`, Py `basket_value_usd` → `handle` → `run`, Rust `decide` → `on_message` → `main`, Java `OrderPlaced.totalCents` (`@JsonProperty`) → `issue` → `onOrderPlaced` (`@KafkaListener`) + `forOrder` (`@GetMapping`) | `StatusBadge`, `formatMoney` (absent); `CustomerLink`, `customer_key` (coarse) |
+| S2: Go `Order.CustomerID` changes | Py `customer_key` chain, Java `OrderPlaced.customerId` | TS `CustomerLink` at 0.6 (camelCase drift, heuristic) |
+| S3: Go handler `GetOrder` changes | `GET /api/orders/{}`, TS `fetchOrder`, `OrderSummary`, Java `forOrder` (RestClient) → `GET /api/invoices/{}` | nothing in ML / worker |
+
+Also tested: golden line spans match real source, serde renames are honoured,
+breaking a contract removes the bridge, a one-line edit = **1 graph write**.
+
+> While writing S1 the engine reported TS `createOrder()` as impacted, which the
+> hand-written oracle had missed: it POSTs `total_cents`, and a changed Go tag
+> leaves `TotalCents = 0` → HTTP 422. Verified by reading the code; oracle fixed.
+
+### Real parsing: tree-sitter pipeline reproduces the oracle exactly
+
+`crates/blaster-extract/tests/conformance.rs` parses `examples/shopfront`
+(Go, TypeScript/TSX, Python, Rust, Java) and requires the output to equal the
+hand-written golden graph node-for-node and edge-for-edge (spans, wire names,
+confidence, owner), and to give identical blast radii. `java_features.rs`
+covers the Java patterns the demo does not use (Feign, RestTemplate with
+concatenated URLs, JAX-RS, `@JsonNaming`, constants from other classes,
+Rabbit), and `robustness.rs` feeds every extractor CRLF files, binary, huge
+and minified files and 150 random mutations per file without a crash.
+
+```
+$ blaster analyze examples/shopfront internal/model.Order.TotalCents --min 0.8
+parsed 21 files in 5 services (rust, java, python, go, typescript)
+graph: 70 nodes, 144 edges, 28 cross-language bridges, 0 unresolved
+```
+
+### Relate is verified, not assumed
+
+`crates/blaster-relate/tests/equivalence.rs` runs every operation against
+both `RelateStore` (all reads via Cypher) and the reference `MemStore` and
+requires identical graphs and blast radii: golden scenarios, incremental
+edits, file delete/re-create, 150 randomised edits, close/re-open of a
+durable single-file `.rl` store, Cypher `shortestPath` Go → TypeScript, the
+vector index against brute force, and the one-statement Cypher blast radius
+against the engine. A second connection in read-only mode refuses every write
+before it runs (the agent's `cypher` tool uses it).
+
+### Performance (release build, Windows laptop, 40k nodes / 78k edges)
+
+| store | per-save re-index p50 | p95 | graph ops / save |
+|---|---|---|---|
+| `MemStore` (reference) | 0.05 ms | 0.08 ms | 2.0 |
+| Relate in-memory | 0.77 ms | 1.19 ms | 2.0 |
+| Relate durable single file (`.rl`) | 3.2 ms | 4.3 ms | 2.0 |
+
+`cargo run -p blaster-relate --release --example relate_bench` reproduces these.
+
+## At scale
+
+`blaster bench-e2e` generates a 60-service, 5-language monorepo (1,872 files,
+~121k lines, 1,836 cross-language bridges) whose ground truth is known, indexes
+it end to end and checks every answer; any miss or leak fails the command and CI
+([full report](docs/BENCHMARK.md)). Measured on a Windows laptop with the
+release `blaster.exe`:
+
+| | MemStore | Relate (durable `.rl`) |
+|---|---|---|
+| Recall of must-change symbols | 540/540 (100%) | 540/540 (100%) |
+| Impacts leaking into unrelated services | 0 | 0 |
+| Initial index (parse + store + link) | 1.7 s | 6.2 s |
+| Save → fresh answer, body edit (p50 / p95) | 0.70 / 0.77 ms | 3.7 / 4.4 ms |
+| Save → fresh answer, new field (p50) | 19 ms | 23 ms |
+| Blast-radius query (p50 / p95) | 0.04 / 0.21 ms | 4.5 / 16 ms |
+
+At **one million lines** (500 services, 15,600 files, Linux VM with 2 vCPU) every
+answer is still right (4,500/4,500, 0 leaks); a body edit is answered in
+0.65 ms (MemStore) / 2.6 ms (Relate), a blast-radius query in 0.16 / 10.6 ms,
+the first index takes 8 s / 74 s, and the process peaks at 1.3 GB. What grows
+with size is a contract change (~90 ms, the linker re-derives all bridges) —
+see [Limits](#limits).
+
+## See it
+
+`blaster ui <REPO> [--store graph.rl]` opens a live map on http://127.0.0.1:7878 —
+services on two banks, their wire contracts as bridges in between. Pick or
+search a symbol and the impact spreads hop by hop across languages. Save a
+file and the map, the blast radius and a "no longer / newly affected" diff
+update by themselves.
+
+![Blast radius of a Go struct field reaching TypeScript, Python and Rust](docs/ui-precise.png)
+
+The page is embedded in the binary (std-only HTTP + Server-Sent Events, no
+network, no JS dependencies). `crates/blaster-cli/tests/ui_http.rs` drives its
+API and waits for the live event after a file save.
+
+## Use it from an AI agent (MCP)
+
+`blaster serve <REPO> [--store graph.rl]` is a Model Context Protocol server
+over stdio. A polling watcher re-indexes every saved file, so answers always
+reflect the code on disk.
+
+| Tool | What the agent gets |
+|---|---|
+| `blast_radius` | every affected symbol per service with file:line, PRECISE/coarse confidence and the dependency path that explains it |
+| `impact_of_change` | same, for the innermost symbols overlapping a file + line range the agent is about to edit |
+| `find_symbol` | fuzzy, convention-insensitive lookup across languages (Relate vector index) |
+| `explain_path` | whether / how a change to A reaches B (impact path), else the structural connection (Cypher `shortestPath`) |
+| `list_contracts` | the service map: endpoints and topics, producers, consumers, payload types per language |
+| `cypher` | read-only Cypher over the live graph (`--store` only); writes are refused by Relate before they run |
+| `graph_stats` | services, counts, unresolved refs, latency of the last incremental update |
+
+Claude Code picks up `.mcp.json` in this repo automatically; for other clients:
+
+```json
+{ "mcpServers": { "blaster": { "command": "/path/to/blaster", "args": ["serve", "/path/to/repo", "--store", "/path/to/graph.rl"] } } }
+```
+
+`crates/blaster-cli/tests/mcp_live.rs` starts the real binary, speaks MCP,
+edits TypeScript and Rust files on disk and asserts the answers change — for
+the in-memory store and for a durable Relate store, including a restart that
+reconciles the persisted graph with the working tree. Measured per save:
+**0.3–0.8 ms** in memory, **~3–4 ms** with Relate (parse + diff + transaction
++ contract re-link).
+
+`blaster watch <REPO> --symbol internal/model.Order.TotalCents` prints every
+incremental update and the refreshed blast radius — handy for live demos.
+
+## Use it on pull requests
+
+`blaster diff <base>` compares the working tree with the merge base of `base`,
+maps the changed lines to the innermost symbols they touch (and symbols the
+change deleted), computes their blast radius in the graph they live in — the
+base graph too, so a renamed JSON tag still reports the consumers on the other
+side of the old link — and marks every hit the change itself does not touch.
+
+```
+$ blaster diff main --fail-on-untouched     # after renaming json:"total_cents" in Go only
+**17 precise hit(s) are not touched by this change.** Other services affected: `billing-service`, `fulfillment-worker`, `ml-pipeline`, `web`.
+| 0.90 | Field `src/types/order#Order.total_cents` | web | `services/web/src/types/order.ts:8` | **no** | ...
+```
+
+`action.yml` makes it a GitHub Action that keeps one PR comment up to date and
+can fail the check; this repository runs it on itself
+(`.github/workflows/blaster-pr.yml`). `crates/blaster-cli/tests/diff_git.rs`
+drives it on a real git repository: rename, partial fix, deleted field,
+Markdown output, error handling.
+
+## Use it from Neo4j tools
+
+```
+blaster index path/to/repo --store graph.rl
+relate serve --bolt 7687 --database graph.rl --read-only --auth none --ws-allow-origin https://browser.neo4j.io   # Neo4j Browser → bolt://localhost:7687
+relate push --to aura.env --database graph.rl                          # copy to Neo4j Aura
+```
+
+[docs/NEO4J.md](docs/NEO4J.md) walks through it; [docs/CYPHER.md](docs/CYPHER.md)
+has the queries (blast radius, drawn paths, service map, naming drift, riskiest
+symbols, dead code). Every query in both files runs in CI against the real
+store, and the Cypher blast radius must equal the engine's answer. Checked by
+hand on 2026-12-02: Neo4j Browser on `relate serve` and a pushed Aura instance
+return the same 20-row blast radius as the engine.
+
+## Install
+
+Download `blaster-<version>-windows-x64.zip` from the releases, unzip, and run
+`blaster.exe --version`. To build it yourself:
+
+```
+powershell -ExecutionPolicy Bypass -File tools\build-release.ps1   # Windows: static CRT, smoke-tested zip in dist\
+tools/build-release.sh                                            # Linux / macOS: tar.gz in dist/
+```
+
+See [QUICKSTART.md](QUICKSTART.md) for the first five minutes.
+
+## Run it
+
+```bash
+cargo test --release               # unit, ground truth, Relate equivalence, parser conformance (5 languages), robustness, Cypher docs, live MCP + UI, PR mode on git, synthetic ground truth
+cargo run --release -p blaster-cli -- bench-e2e --domains 12                # ~95k-line polyglot benchmark
+cargo run --release -p blaster-cli -- ui examples/shopfront                 # then open http://127.0.0.1:7878
+cargo run --release -p blaster-cli -- analyze examples/shopfront internal/model.Order.TotalCents
+cargo run --release -p blaster-cli -- analyze examples/shopfront com.shopfront.billing.OrderPlaced.totalCents
+cargo run --release -p blaster-cli -- diff origin/main                       # PR impact report
+cargo run --release -p blaster-cli -- index examples/shopfront --store shop.rl
+cargo run --release -p blaster-cli -- analyze examples/shopfront crate::reserve::decide --store shop.rl
+cargo run --release -p blaster-cli -- demo                                  # S1 on the golden graph
+cargo run --release -p blaster-cli -- demo internal/http.GetOrder           # S3
+cargo run --release -p blaster-cli -- demo crate::reserve::decide --min 0.3
+cargo run --release -p blaster-cli -- bench --files 5000 --edits 2000
+```
+
+## Limits
+
+Measured, not guessed — these are the next things to fix for very large repos:
+
+- **Contract changes re-link the whole graph** (6 ms at 120k lines, ~90 ms at 1M). Body edits stay constant (<1 ms / ~3 ms).
+- **The watcher polls** file metadata (~20 ms per pass over 16k files on Linux). OS file events would make it free.
+- **Parsing is single-threaded** (~7.5 s per million lines). Files are independent, so it parallelises cleanly.
+- **Memory** is about 1.3 GB per million lines with the Relate store; beyond a few million lines, one store per service group is the way.
+- **Contracts** are HTTP routes, topics and JSON field names. gRPC / protobuf, OpenAPI, GraphQL and SQL schemas are not linked yet, and calls through interfaces / dependency injection resolve only to concrete types.
+- The large-scale ground truth is synthetic (generated with known answers); on real repositories, confidence scores are the honest signal, not a recall number.
+
+## Roadmap
+
+- [x] **Core**: CPG schema, stable IDs, incremental store with self-healing edges, contract linker, blast-radius engine, ground-truth suite, benchmark
+- [x] **RelateStore**: minimal-diff writes in one transaction, all reads via Cypher, durable `.rl`, verified equivalent to `MemStore`
+- [x] **Extractors** (tree-sitter, two-pass with per-service symbol tables): Go, TypeScript/TSX, Python, Rust — reproduce `demo.rs` exactly
+- [x] **Watcher**: dependency-free polling, per-file re-parse, service-wide re-resolve only when declarations change
+- [x] **MCP server**: `blast_radius`, `impact_of_change`, `find_symbol` (vector index), `explain_path`, `list_contracts`, `graph_stats`
+- [x] **Visualisation**: live web map with blast-wave animation and save-time diff (`blaster ui`)
+- [x] Re-link only when a contract-touching file changes, from the write mirror (Relate body edit 268 ms → 2.3 ms on the cloud VM)
+- [x] Large-scale end-to-end benchmark with ground truth (`bench-e2e`) and one-command release builds
+- [x] **Java** (Spring MVC / WebFlux clients, Feign, JAX-RS, Jackson, Kafka / Rabbit / JMS listeners), in the demo and the benchmark
+- [x] **PR mode** (`blaster diff`, GitHub Action with a self-updating comment) and CI on Windows / Linux / macOS
+- [x] **Neo4j**: `:AFFECTS` relationships, documented and tested Cypher, read-only `cypher` MCP tool, Browser / Aura flow
+- [ ] Next: structural vs. behavioural impact classes, nested payload types, protobuf / OpenAPI ingestion, C#, Kotlin
+
+## Layout
+
+```
+crates/blaster-core     schema, store, linker, impact engine (no dependencies)
+crates/blaster-relate   Relate backend + equivalence tests + benchmark
+crates/blaster-extract  tree-sitter extractors (Go, TS/TSX, Python, Rust, Java) + conformance / robustness tests
+crates/blaster-cli      `blaster ui`, `serve` (MCP), `diff`, `index`, `watch`, `analyze`, `demo`, `bench`, `bench-e2e`
+examples/shopfront      5-language demo monorepo + ground truth
+docs/                   Neo4j guide, Cypher cookbook, benchmark report
+action.yml, .github/    GitHub Action (PR comment) and CI / release workflows
+```
+
+License: Apache-2.0

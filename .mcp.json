@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "blaster": {
+      "command": "cargo",
+      "args": ["run", "--release", "-q", "-p", "blaster-cli", "--", "serve", "examples/shopfront", "--store", "shopfront.rl"]
+    }
+  }
+}

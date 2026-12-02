@@ -1,0 +1,11 @@
+[package]
+name = "blaster-core"
+description = "Language-agnostic Code Property Graph, incremental store and blast-radius engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Intentionally dependency-free: the core must compile to native, WASM and be
+# trivially auditable. Parsers (tree-sitter) and storage backends (Relate) live
+# in separate crates that depend on this one.
+[dependencies]

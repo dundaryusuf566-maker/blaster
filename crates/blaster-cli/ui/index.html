@@ -1,0 +1,672 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blaster</title>
+<style>
+  :root {
+    --film: #e9edea;
+    --film-deep: #dde3df;
+    --grid: #cfd7d2;
+    --ink: #1d2b3a;
+    --ink-soft: #55657a;
+    --signal: #d7263d;
+    --signal-soft: #f6d3d8;
+    --bridge: #2f6f8f;
+    --go: #cfe6ea;
+    --typescript: #d9ddf2;
+    --python: #efe6c8;
+    --rust: #ead6cc;
+    --java: #e0e8d0;
+    --csharp: #e6d8ee;
+    --ui: "Bahnschrift", "DIN Alternate", "Barlow", "Fira Sans", system-ui, sans-serif;
+    --code: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, "DejaVu Sans Mono", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--film);
+    color: var(--ink);
+    font: 15px/1.45 var(--ui);
+    display: grid;
+    grid-template-rows: auto 1fr;
+    overflow: hidden;
+  }
+
+  /* ---------------------------------------------------------------- top bar */
+  .bar {
+    display: grid;
+    grid-template-columns: auto minmax(240px, 460px) 1fr;
+    align-items: center;
+    gap: 24px;
+    padding: 12px 20px;
+    border-bottom: 1.5px solid var(--ink);
+    background: var(--film);
+    position: relative;
+    z-index: 3;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand b { font-size: 22px; font-weight: 700; letter-spacing: -0.01em; font-stretch: 85%; }
+  .brand span { color: var(--ink-soft); font-size: 14px; }
+  .search { position: relative; }
+  .search input {
+    width: 100%;
+    font: 15px var(--code);
+    color: var(--ink);
+    background: #f7f9f8;
+    border: 1.5px solid var(--ink);
+    border-radius: 3px;
+    padding: 8px 12px;
+  }
+  .search input::placeholder { color: #8a97a6; font-family: var(--ui); }
+  .search input:focus-visible { outline: 3px solid var(--bridge); outline-offset: 1px; }
+  .suggest {
+    position: absolute; left: 0; right: 0; top: calc(100% + 4px);
+    margin: 0; padding: 4px 0; list-style: none;
+    background: #f7f9f8; border: 1.5px solid var(--ink); border-radius: 3px;
+    box-shadow: 4px 4px 0 var(--grid);
+    display: none;
+  }
+  .suggest.open { display: block; }
+  .suggest li { padding: 6px 12px; cursor: pointer; display: grid; grid-template-columns: 1fr auto; gap: 12px; }
+  .suggest li[aria-selected="true"], .suggest li:hover { background: var(--film-deep); }
+  .suggest .q { font-family: var(--code); font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .suggest .m { color: var(--ink-soft); font-size: 13px; }
+  .status { justify-self: end; display: flex; gap: 22px; color: var(--ink-soft); font-size: 14px; white-space: nowrap; }
+  .status strong { color: var(--ink); font-weight: 600; }
+  .status .pulse strong { color: var(--signal); }
+
+  /* ---------------------------------------------------------------- layout */
+  main { display: grid; grid-template-columns: 1fr 400px; min-height: 0; }
+  .map {
+    position: relative; min-width: 0; min-height: 0; overflow: hidden;
+    background-color: var(--film);
+    background-image:
+      linear-gradient(var(--grid) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size: 24px 24px;
+    cursor: grab;
+  }
+  .map.dragging { cursor: grabbing; }
+  svg#map { width: 100%; height: 100%; display: block; }
+  .legend {
+    position: absolute; left: 16px; bottom: 14px;
+    display: flex; gap: 18px; align-items: center;
+    background: rgba(233, 237, 234, 0.92); border: 1px solid var(--ink); border-radius: 3px;
+    padding: 6px 12px; font-size: 13px;
+  }
+  .legend i { display: inline-block; width: 14px; height: 12px; vertical-align: -1px; margin-right: 6px; border: 1px solid var(--signal); }
+  .legend .fill { background: var(--signal); }
+  .legend .hatch { background: repeating-linear-gradient(135deg, #e9a3ad 0 2px, #fbecee 2px 5px); }
+  .legend .br { border: 0; border-top: 2px dashed var(--bridge); height: 0; width: 18px; vertical-align: 3px; }
+
+  /* ---------------------------------------------------------------- map svg */
+  .region-bg { stroke: var(--ink); stroke-width: 1.5; }
+  .region-title { font: 600 16px var(--ui); fill: var(--ink); }
+  .region-sub { font: 13px var(--ui); fill: var(--ink-soft); }
+  .file-label { font: 12px var(--code); fill: var(--ink-soft); }
+  .row { cursor: pointer; }
+  .row rect.hit-bg { fill: transparent; transition: fill 220ms ease; }
+  .row text.name { font: 13px var(--code); fill: var(--ink); transition: fill 220ms ease; }
+  .row text.line { font: 11px var(--code); fill: #8a97a6; }
+  .row .glyph { fill: var(--ink); }
+  .row:hover rect.hit-bg { fill: rgba(29, 43, 58, 0.07); }
+  .row:focus { outline: none; }
+  .row:focus-visible rect.hit-bg { stroke: var(--bridge); stroke-width: 2.5; }
+  .row.precise rect.hit-bg { fill: var(--signal); }
+  .row.precise text.name, .row.precise text.line { fill: #fff; }
+  .row.precise .glyph { fill: #fff; }
+  .row.coarse rect.hit-bg { fill: url(#hatch); stroke: var(--signal); stroke-width: 1; }
+  .row.coarse text.name { font-weight: 600; }
+  .row.seed rect.hit-bg { fill: var(--ink); }
+  .row.seed text.name, .row.seed text.line { fill: #fff; }
+  .row.seed .glyph { fill: #fff; }
+  .row.flash rect.flash-ring { animation: flash 1400ms ease-out; }
+  rect.flash-ring { fill: none; stroke: var(--bridge); stroke-width: 0; }
+  @keyframes flash { 0% { stroke-width: 4; } 100% { stroke-width: 0; } }
+
+  .contract rect { fill: #f7f9f8; stroke: var(--bridge); stroke-width: 1.5; }
+  .contract text { font: 13px var(--code); fill: var(--bridge); }
+  .contract .ckind { font: 12px var(--ui); fill: var(--ink-soft); }
+  .contract.precise rect { fill: var(--signal); stroke: var(--signal); }
+  .contract.precise text { fill: #fff; }
+  .contract.coarse rect { fill: url(#hatch); stroke: var(--signal); }
+  .contract.coarse text.ckey { fill: var(--ink); }
+  .contract.seed rect { fill: var(--ink); stroke: var(--ink); }
+  .contract.seed text { fill: #fff; }
+
+  .link { fill: none; stroke: var(--bridge); stroke-width: 1.2; opacity: 0.45; }
+  .link.maps { stroke-dasharray: 4 4; opacity: 0.28; }
+  .trace { fill: none; stroke: var(--signal); stroke-linecap: round; }
+  .trace.coarse { stroke-dasharray: 5 5; }
+  .trace.anim { stroke-dasharray: var(--len); stroke-dashoffset: var(--len); animation: draw 420ms ease-out forwards; }
+  .trace.coarse.anim { animation: drawdash 420ms ease-out forwards; }
+  @keyframes draw { to { stroke-dashoffset: 0; } }
+  @keyframes drawdash { from { opacity: 0; } to { opacity: 1; } }
+
+  /* ---------------------------------------------------------------- report */
+  .report { border-left: 1.5px solid var(--ink); background: #f3f6f4; overflow-y: auto; padding: 22px 24px 40px; }
+  .report h1 { font: 600 24px/1.2 var(--ui); margin: 0 0 10px; letter-spacing: -0.01em; font-stretch: 90%; }
+  .report h1 code { font: 600 21px var(--code); word-break: break-all; }
+  .report p { margin: 0 0 14px; max-width: 60ch; }
+  .report .muted { color: var(--ink-soft); }
+  .examples { display: grid; gap: 8px; margin-top: 18px; }
+  .examples button, .chip {
+    text-align: left; font: 14px var(--code); color: var(--ink);
+    background: #fff; border: 1.5px solid var(--ink); border-radius: 3px; padding: 8px 12px; cursor: pointer;
+  }
+  .examples button span { display: block; font: 13px var(--ui); color: var(--ink-soft); margin-top: 2px; }
+  .examples button:hover, .chip:hover { background: var(--film-deep); }
+  button:focus-visible { outline: 3px solid var(--bridge); outline-offset: 2px; }
+  .summary { font-size: 17px; margin: 14px 0 6px; }
+  .summary strong { color: var(--signal); }
+  .controls { display: flex; gap: 16px; align-items: center; margin: 10px 0 18px; font-size: 14px; }
+  .controls label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+  .delta { border: 1.5px solid var(--bridge); border-radius: 3px; padding: 10px 12px; margin: 0 0 18px; background: #fff; font-size: 14px; }
+  .delta b { color: var(--bridge); }
+  .delta code { font: 13px var(--code); }
+  .svc { margin: 0 0 18px; }
+  .svc h2 { font: 600 15px var(--ui); margin: 0 0 6px; display: flex; justify-content: space-between; border-bottom: 1px solid var(--ink); padding-bottom: 4px; }
+  .svc h2 span { font-weight: 400; color: var(--ink-soft); }
+  .hit { display: grid; grid-template-columns: 44px 1fr; gap: 10px; padding: 7px 4px; border-radius: 3px; cursor: pointer; }
+  .hit:hover, .hit.active { background: var(--film-deep); }
+  .hit .conf { font: 600 13px var(--code); text-align: right; padding-top: 1px; }
+  .hit.precise .conf { color: var(--signal); }
+  .meter { height: 3px; background: var(--grid); margin: 5px 0 0 6px; }
+  .meter i { display: block; height: 3px; background: var(--signal); }
+  .hit.coarse .meter i { background: repeating-linear-gradient(90deg, var(--signal) 0 3px, transparent 3px 5px); }
+  .hit .q { font: 13.5px var(--code); word-break: break-all; }
+  .hit .where { font-size: 13px; color: var(--ink-soft); }
+  .hit .why { font: 12px/1.5 var(--code); color: var(--ink-soft); margin-top: 4px; display: none; }
+  .hit.active .why { display: block; }
+  .why .k { color: var(--bridge); }
+
+  .toast {
+    position: fixed; right: 424px; bottom: 18px; z-index: 5;
+    background: var(--ink); color: #fff; border-radius: 3px; padding: 10px 14px; font-size: 14px;
+    transform: translateY(12px); opacity: 0; transition: opacity 200ms, transform 200ms; pointer-events: none;
+    max-width: 520px;
+  }
+  .toast.show { opacity: 1; transform: none; }
+  .toast code { font: 13px var(--code); }
+
+  @media (max-width: 1100px) {
+    main { grid-template-columns: 1fr; grid-template-rows: 1fr 45vh; }
+    .report { border-left: 0; border-top: 1.5px solid var(--ink); }
+    .toast { right: 16px; }
+    .bar { grid-template-columns: auto 1fr; }
+    .status { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+    .trace.anim { stroke-dashoffset: 0; }
+  }
+</style>
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><b>Blaster</b><span id="repo">loading graph…</span></div>
+  <div class="search" role="combobox" aria-expanded="false" aria-owns="suggest" aria-haspopup="listbox">
+    <input id="q" type="search" autocomplete="off" spellcheck="false" placeholder="Find a symbol, e.g. totalCents" aria-label="Find a symbol" aria-controls="suggest">
+    <ul id="suggest" class="suggest" role="listbox"></ul>
+  </div>
+  <div class="status" aria-live="polite">
+    <span id="stat-graph"></span>
+    <span id="stat-live"></span>
+  </div>
+</header>
+<main>
+  <section class="map" id="mapwrap" aria-label="Dependency map">
+    <svg id="map" role="img" aria-label="Services, their symbols and the contracts between them">
+      <defs>
+        <pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <rect width="7" height="7" fill="#fbecee"></rect>
+          <line x1="0" y1="0" x2="0" y2="7" stroke="#e9a3ad" stroke-width="2"></line>
+        </pattern>
+      </defs>
+      <g id="viewport">
+        <g id="regions"></g>
+        <g id="links"></g>
+        <g id="traces"></g>
+        <g id="contracts"></g>
+        <g id="rows"></g>
+      </g>
+    </svg>
+    <div class="legend" aria-hidden="true">
+      <span><i class="fill"></i>Must change</span>
+      <span><i class="hatch"></i>Worth a look</span>
+      <span><i class="br"></i>Shared wire contract</span>
+    </div>
+  </section>
+  <aside class="report" id="report" aria-live="polite"></aside>
+</main>
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+"use strict";
+const NS = "http://www.w3.org/2000/svg";
+const PRECISE = 0.8;
+const ROW = 20, W = 300, PAD = 14, HEAD = 46, FILE_HEAD = 20, FILE_GAP = 10, STRAIT = 300, BANK_GAP = 34;
+const LANG_NAME = { go: "Go", typescript: "TypeScript", python: "Python", rust: "Rust", java: "Java", csharp: "C#" };
+const KIND_NAME = { Function: "function", Method: "method", Type: "type", Field: "field", Endpoint: "endpoint", Topic: "topic" };
+
+const state = { graph: null, geo: null, seed: null, blast: null, prevHits: null, delta: null, showCoarse: false, activeHit: null, view: null };
+const $ = (id) => document.getElementById(id);
+const el = (tag, attrs = {}, parent) => {
+  const n = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  if (parent) parent.appendChild(n);
+  return n;
+};
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fileName = (f) => (f || "").split("/").pop();
+const api = (p) => fetch(p, { cache: "no-store" }).then((r) => r.json());
+
+// ---------------------------------------------------------------- layout
+// Services sit on two banks of a "strait"; contracts (endpoints, topics) are
+// the bridges in the middle, placed at the height of the code that uses them.
+function layout(g) {
+  const byId = new Map(g.nodes.map((n) => [n.id, n]));
+  const svcContracts = new Map(g.services.map((s) => [s.name, new Set()]));
+  const contractEdges = new Set(["EXPOSES", "REQUESTS", "PUBLISHES", "SUBSCRIBES"]);
+  for (const e of g.edges) {
+    if (!contractEdges.has(e.kind)) continue;
+    const a = byId.get(e.src), c = byId.get(e.dst);
+    if (a && c && svcContracts.has(a.service)) svcContracts.get(a.service).add(c.id);
+  }
+  // Rows per service, grouped by file, ordered by line.
+  const regions = g.services.map((s) => {
+    const nodes = g.nodes.filter((n) => n.service === s.name && n.file);
+    const files = [...new Set(nodes.map((n) => n.file))].sort();
+    const groups = files.map((f) => ({ file: f, rows: nodes.filter((n) => n.file === f).sort((a, b) => (a.line - b.line) || a.qname.localeCompare(b.qname)) }));
+    const height = HEAD + groups.reduce((h, gr) => h + FILE_HEAD + gr.rows.length * ROW + FILE_GAP, 0) + PAD - FILE_GAP;
+    return { ...s, groups, height, contracts: svcContracts.get(s.name) };
+  });
+  // Hub (most contracts) on the right bank, the rest on the left; rebalance heights.
+  regions.sort((a, b) => b.contracts.size - a.contracts.size || a.name.localeCompare(b.name));
+  const right = regions.length ? [regions[0]] : [];
+  const left = regions.slice(1);
+  const h = (bank) => bank.reduce((s, r) => s + r.height + BANK_GAP, 0);
+  while (left.length > 1 && h(left) - h(right) > left[left.length - 1].height) right.push(left.pop());
+  const leftX = 0, rightX = W + STRAIT;
+  const place = (bank, x, side) => {
+    let y = 0;
+    const total = h(bank) - BANK_GAP;
+    const maxH = Math.max(h(left), h(right)) - BANK_GAP;
+    y = (maxH - total) / 2;
+    for (const r of bank) { r.x = x; r.y = y; r.side = side; y += r.height + BANK_GAP; }
+  };
+  place(left, leftX, "left");
+  place(right, rightX, "right");
+  // Row geometry.
+  const pos = new Map();
+  for (const r of regions) {
+    let y = r.y + HEAD;
+    for (const gr of r.groups) {
+      gr.y = y; y += FILE_HEAD;
+      for (const n of gr.rows) {
+        const indent = n.kind === "Field" ? 18 : 0;
+        pos.set(n.id, { x: r.x, y, w: W, indent, region: r, anchorX: r.side === "left" ? r.x + W : r.x, outerX: r.side === "left" ? r.x : r.x + W, cy: y + ROW / 2 });
+        y += ROW;
+      }
+      y += FILE_GAP;
+    }
+  }
+  // Contracts: at the mean height of the rows that use them, then de-overlap.
+  const contracts = g.nodes.filter((n) => !n.file);
+  const cpos = contracts.map((c) => {
+    const ys = g.edges.filter((e) => contractEdges.has(e.kind) && e.dst === c.id && pos.has(e.src)).map((e) => pos.get(e.src).cy);
+    return { node: c, y: ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length : 0 };
+  }).sort((a, b) => a.y - b.y);
+  const CH = 46;
+  for (let i = 1; i < cpos.length; i++) if (cpos[i].y - cpos[i - 1].y < CH) cpos[i].y = cpos[i - 1].y + CH;
+  for (const c of cpos) pos.set(c.node.id, { x: W + 40, y: c.y - 15, w: STRAIT - 80, cy: c.y, contract: true, leftX: W + 40, rightX: W + STRAIT - 40 });
+  const maxY = Math.max(...regions.map((r) => r.y + r.height), ...cpos.map((c) => c.y + 30), 100);
+  return { regions, pos, byId, width: W * 2 + STRAIT, height: maxY };
+}
+
+// ---------------------------------------------------------------- drawing
+function curve(x1, y1, x2, y2) {
+  const dx = Math.max(40, Math.abs(x2 - x1) * 0.5);
+  const s1 = x2 >= x1 ? 1 : -1;
+  return `M${x1},${y1} C${x1 + s1 * dx},${y1} ${x2 - s1 * dx},${y2} ${x2},${y2}`;
+}
+
+function contractAnchor(cp, fromX) { return fromX < cp.x + cp.w / 2 ? cp.leftX : cp.rightX; }
+
+/** Geometry of an edge between two positioned nodes. */
+function edgePath(geo, a, b) {
+  const pa = geo.pos.get(a), pb = geo.pos.get(b);
+  if (!pa || !pb) return null;
+  if (pa.contract && pb.contract) return null;
+  if (pa.contract || pb.contract) {
+    const [c, r] = pa.contract ? [pa, pb] : [pb, pa];
+    const cx = contractAnchor(c, r.anchorX);
+    return pa.contract ? curve(cx, c.cy, r.anchorX, r.cy) : curve(r.anchorX, r.cy, cx, c.cy);
+  }
+  if (pa.region === pb.region) {
+    // Same service: an arc on the outer side of the bank.
+    const side = pa.region.side === "left" ? -1 : 1;
+    const x = pa.outerX, bulge = side * (18 + Math.min(90, Math.abs(pb.cy - pa.cy) * 0.25));
+    return `M${x},${pa.cy} C${x + bulge},${pa.cy} ${x + bulge},${pb.cy} ${x},${pb.cy}`;
+  }
+  return curve(pa.anchorX, pa.cy, pb.anchorX, pb.cy);
+}
+
+function drawMap() {
+  const g = state.graph, geo = state.geo;
+  const regionsG = $("regions"), linksG = $("links"), rowsG = $("rows"), contractsG = $("contracts");
+  for (const n of [regionsG, linksG, rowsG, contractsG]) n.replaceChildren();
+  for (const r of geo.regions) {
+    el("rect", { x: r.x, y: r.y, width: W, height: r.height, rx: 4, class: "region-bg", fill: `var(--${r.lang}, #e6e6e6)` }, regionsG);
+    const t = el("text", { x: r.x + PAD, y: r.y + 24, class: "region-title" }, regionsG);
+    t.textContent = r.name;
+    const st = el("text", { x: r.x + W - PAD, y: r.y + 24, class: "region-sub", "text-anchor": "end" }, regionsG);
+    st.textContent = LANG_NAME[r.lang] || r.lang;
+    for (const gr of r.groups) {
+      const ft = el("text", { x: r.x + PAD, y: gr.y + 14, class: "file-label" }, regionsG);
+      ft.textContent = gr.file.slice(r.root.length + 1);
+    }
+  }
+  // Always-visible links: contract participation and cross-language field bridges.
+  for (const e of g.edges) {
+    const shown = ["EXPOSES", "REQUESTS", "PUBLISHES", "SUBSCRIBES", "PAYLOAD", "MAPS_TO"].includes(e.kind);
+    if (!shown) continue;
+    const d = edgePath(geo, e.src, e.dst);
+    if (d) el("path", { d, class: "link" + (e.kind === "MAPS_TO" ? " maps" : "") }, linksG);
+  }
+  for (const [id, p] of geo.pos) {
+    const n = geo.byId.get(id);
+    if (!n) continue;
+    if (p.contract) {
+      const grp = el("g", { class: "contract row", "data-id": id, tabindex: 0, role: "button", "aria-label": `${KIND_NAME[n.kind]} ${n.qname}` }, contractsG);
+      el("rect", { x: p.x, y: p.y, width: p.w, height: 30, rx: 15 }, grp);
+      const k = el("text", { x: p.x + 14, y: p.y + 19.5, class: "ckind" }, grp);
+      k.textContent = n.kind === "Topic" ? "topic" : "http";
+      const t = el("text", { x: p.x + 50, y: p.y + 19.5, class: "ckey" }, grp);
+      t.textContent = n.qname.length > 26 ? n.qname.slice(0, 25) + "…" : n.qname;
+      continue;
+    }
+    const grp = el("g", { class: "row", "data-id": id, tabindex: 0, role: "button", "aria-label": `${KIND_NAME[n.kind]} ${n.qname} in ${n.service}` }, rowsG);
+    el("rect", { x: p.x + 6, y: p.y + 1, width: W - 12, height: ROW - 2, rx: 2, class: "hit-bg" }, grp);
+    el("rect", { x: p.x + 6, y: p.y + 1, width: W - 12, height: ROW - 2, rx: 2, class: "flash-ring" }, grp);
+    const gx = p.x + PAD + p.indent, gy = p.y + ROW / 2;
+    if (n.kind === "Type") el("rect", { x: gx, y: gy - 4, width: 8, height: 8, class: "glyph" }, grp);
+    else if (n.kind === "Field") el("circle", { cx: gx + 4, cy: gy, r: 2.6, class: "glyph" }, grp);
+    else el("path", { d: `M${gx},${gy - 4.5} L${gx + 8},${gy} L${gx},${gy + 4.5} Z`, class: "glyph" }, grp);
+    const t = el("text", { x: gx + 16, y: p.y + 14, class: "name" }, grp);
+    t.textContent = n.kind === "Field" && n.wire && n.wire !== n.name ? `${n.name} → "${n.wire}"` : n.name;
+    const ln = el("text", { x: p.x + W - PAD, y: p.y + 14, class: "line", "text-anchor": "end" }, grp);
+    ln.textContent = n.line ?? "";
+  }
+}
+
+function applyBlast(animate) {
+  const geo = state.geo;
+  const tracesG = $("traces");
+  tracesG.replaceChildren();
+  document.querySelectorAll("#map .row").forEach((r) => r.classList.remove("precise", "coarse", "seed"));
+  if (!state.blast) return;
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const step = animate && !reduce ? 130 : 0;
+  for (const s of state.blast.seeds) document.querySelector(`#map [data-id="${s.id}"]`)?.classList.add("seed");
+  const drawn = new Set();
+  const hits = state.blast.hits.filter((h) => state.showCoarse || h.confidence >= PRECISE);
+  for (const h of hits) {
+    const node = document.querySelector(`#map [data-id="${h.id}"]`);
+    if (node) {
+      const tier = h.confidence >= PRECISE ? "precise" : "coarse";
+      node.style.transitionDelay = "0ms";
+      if (step) {
+        node.querySelectorAll("rect.hit-bg, text").forEach((x) => (x.style.transitionDelay = `${h.depth * step}ms`));
+      }
+      node.classList.add(tier);
+    }
+    const only = state.activeHit;
+    h.path.forEach((p, i) => {
+      const key = `${p.src}>${p.dst}>${p.kind}`;
+      if (drawn.has(key) && !(only && only === h.id)) return;
+      drawn.add(key);
+      const d = edgePath(geo, p.src, p.dst);
+      if (!d) return;
+      const strong = only ? only === h.id : true;
+      const precise = h.confidence >= PRECISE;
+      const path = el("path", { d, class: "trace" + (precise ? "" : " coarse") + (step ? " anim" : "") }, tracesG);
+      path.setAttribute("stroke-width", strong ? (precise ? 2.4 : 1.6) : 1);
+      path.setAttribute("opacity", strong ? 0.95 : 0.25);
+      if (step) {
+        const len = path.getTotalLength();
+        path.style.setProperty("--len", len);
+        path.style.animationDelay = `${i * step}ms`;
+        if (precise) { path.style.strokeDasharray = len; path.style.strokeDashoffset = len; }
+      }
+    });
+  }
+}
+
+// ---------------------------------------------------------------- pan & zoom
+function fit() {
+  const geo = state.geo, box = $("mapwrap").getBoundingClientRect();
+  const m = 48, w = geo.width + 2 * m, h = geo.height + 2 * m;
+  const s = Math.min(box.width / w, box.height / h, 1.6);
+  state.view = { s, x: (box.width - geo.width * s) / 2, y: Math.max(m * s, (box.height - geo.height * s) / 2) };
+  applyView();
+}
+function applyView() {
+  const v = state.view;
+  $("viewport").setAttribute("transform", `translate(${v.x},${v.y}) scale(${v.s})`);
+}
+(function panZoom() {
+  const wrap = $("mapwrap");
+  let drag = null;
+  wrap.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const r = wrap.getBoundingClientRect(), v = state.view;
+    const k = Math.exp(-e.deltaY * 0.0015), ns = Math.min(3, Math.max(0.25, v.s * k));
+    const px = e.clientX - r.left, py = e.clientY - r.top;
+    v.x = px - (px - v.x) * (ns / v.s); v.y = py - (py - v.y) * (ns / v.s); v.s = ns;
+    applyView();
+  }, { passive: false });
+  wrap.addEventListener("pointerdown", (e) => {
+    if (e.target.closest(".row")) return;
+    drag = { x: e.clientX, y: e.clientY, vx: state.view.x, vy: state.view.y };
+    wrap.classList.add("dragging"); wrap.setPointerCapture(e.pointerId);
+  });
+  wrap.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    state.view.x = drag.vx + e.clientX - drag.x; state.view.y = drag.vy + e.clientY - drag.y; applyView();
+  });
+  wrap.addEventListener("pointerup", () => { drag = null; wrap.classList.remove("dragging"); });
+  wrap.addEventListener("dblclick", fit);
+})();
+
+// ---------------------------------------------------------------- report panel
+function describeNode(n) {
+  const lang = LANG_NAME[n.lang] || n.lang;
+  if (!n.file) return `Shared ${KIND_NAME[n.kind]} contract`;
+  return `${lang} ${KIND_NAME[n.kind]} in ${n.service}, ${fileName(n.file)} line ${n.line}`;
+}
+
+function renderEmpty() {
+  $("report").innerHTML = `
+    <h1>What breaks if this changes?</h1>
+    <p>Pick a symbol on the map or search for one. Blaster follows the change through code and across the wire contracts between services, and marks what must change with it.</p>
+    <p class="muted">Try one of these:</p>
+    <div class="examples">
+      <button data-sym="internal/model.Order.TotalCents">Order.TotalCents<span>A Go struct field sent to three other services</span></button>
+      <button data-sym="internal/http.GetOrder">GetOrder<span>A Go HTTP handler</span></button>
+      <button data-sym="internal/model.Order.CustomerID">Order.CustomerID<span>Matched by naming convention in TypeScript</span></button>
+    </div>`;
+  $("report").querySelectorAll("[data-sym]").forEach((b) => b.addEventListener("click", () => selectSymbol({ symbol: b.dataset.sym })));
+}
+
+function pathText(h) {
+  const byId = state.geo.byId;
+  const name = (id) => esc(byId.get(id)?.name ?? id);
+  return h.path.map((p) => (p.forward ? `→ <span class="k">${p.kind}</span> → ${name(p.dst)}` : `← <span class="k">${p.kind}</span> ← ${name(p.src)}`)).join("<br>");
+}
+
+function renderReport() {
+  const b = state.blast, seed = b.seeds[0];
+  const hits = b.hits.filter((h) => state.showCoarse || h.confidence >= PRECISE);
+  const precise = b.hits.filter((h) => h.confidence >= PRECISE).length;
+  const services = [...new Set(b.hits.map((h) => h.service).filter(Boolean))];
+  const groups = new Map();
+  for (const h of hits) {
+    const key = h.service || "Contracts";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(h);
+  }
+  let delta = "";
+  if (state.delta && (state.delta.gone.length || state.delta.added.length)) {
+    const fmt = (xs) => xs.map((x) => `<code>${esc(x)}</code>`).join(", ");
+    delta = `<div class="delta">${state.delta.gone.length ? `<div><b>No longer affected:</b> ${fmt(state.delta.gone)}</div>` : ""}${state.delta.added.length ? `<div><b>Newly affected:</b> ${fmt(state.delta.added)}</div>` : ""}</div>`;
+  }
+  const lang = (svc) => LANG_NAME[state.graph.services.find((s) => s.name === svc)?.lang] || "";
+  $("report").innerHTML = `
+    <h1><code>${esc(seed.name)}</code></h1>
+    <p class="muted">${esc(describeNode(seed))}</p>
+    <p class="summary">${b.hits.length} symbols in ${services.length} services are affected. <strong>${precise} must change</strong>, ${b.hits.length - precise} worth a look.</p>
+    <div class="controls">
+      <label><input type="checkbox" id="coarse" ${state.showCoarse ? "checked" : ""}> Show symbols worth a look</label>
+      <button class="chip" id="clear">Clear</button>
+    </div>
+    ${delta}
+    ${[...groups].map(([svc, hs]) => `
+      <section class="svc">
+        <h2>${esc(svc)} <span>${esc(lang(svc))}</span></h2>
+        ${hs.map((h) => `
+          <div class="hit ${h.confidence >= PRECISE ? "precise" : "coarse"} ${state.activeHit === h.id ? "active" : ""}" data-id="${h.id}" tabindex="0" role="button">
+            <div><div class="conf">${h.confidence.toFixed(2)}</div><div class="meter"><i style="width:${Math.round(h.confidence * 100)}%"></i></div></div>
+            <div>
+              <div class="q">${esc(h.qname)}</div>
+              <div class="where">${h.file ? `${esc(fileName(h.file))}:${h.line}` : "wire contract"}, ${h.depth} ${h.depth === 1 ? "hop" : "hops"}</div>
+              <div class="why">${esc(seed.name)}<br>${pathText(h)}</div>
+            </div>
+          </div>`).join("")}
+      </section>`).join("")}`;
+  $("coarse").addEventListener("change", (e) => { state.showCoarse = e.target.checked; renderReport(); applyBlast(false); });
+  $("clear").addEventListener("click", clearSelection);
+  $("report").querySelectorAll(".hit").forEach((hEl) => {
+    const toggle = () => { state.activeHit = state.activeHit === hEl.dataset.id ? null : hEl.dataset.id; renderReport(); applyBlast(false); };
+    hEl.addEventListener("click", toggle);
+    hEl.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+  });
+}
+
+function clearSelection() {
+  state.seed = null; state.blast = null; state.activeHit = null; state.delta = null; state.prevHits = null;
+  applyBlast(false); renderEmpty();
+}
+
+async function selectSymbol(sel, { animate = true, keepDelta = false } = {}) {
+  const q = sel.id ? `id=${sel.id}` : `symbol=${encodeURIComponent(sel.symbol)}`;
+  const b = await api(`/api/blast?${q}&min=0.2`);
+  if (b.error) { toast(esc(b.error)); return; }
+  const before = keepDelta && state.blast ? new Map(state.blast.hits.filter((h) => h.confidence >= PRECISE).map((h) => [h.id, h.name])) : null;
+  state.seed = { id: b.seeds[0].id };
+  state.blast = b;
+  if (!keepDelta) state.activeHit = null;
+  if (before) {
+    const now = new Map(b.hits.filter((h) => h.confidence >= PRECISE).map((h) => [h.id, h.name]));
+    state.delta = { gone: [...before].filter(([id]) => !now.has(id)).map(([, n]) => n), added: [...now].filter(([id]) => !before.has(id)).map(([, n]) => n) };
+  } else state.delta = null;
+  renderReport();
+  applyBlast(animate);
+}
+
+// ---------------------------------------------------------------- search
+(function search() {
+  const input = $("q"), list = $("suggest"), box = input.parentElement;
+  let items = [], idx = -1, timer = null;
+  const close = () => { list.classList.remove("open"); box.setAttribute("aria-expanded", "false"); idx = -1; };
+  const render = () => {
+    list.replaceChildren(...items.map((m, i) => {
+      const li = document.createElement("li");
+      li.setAttribute("role", "option");
+      li.setAttribute("aria-selected", i === idx ? "true" : "false");
+      li.innerHTML = `<span class="q">${esc(m.qname)}</span><span class="m">${esc(m.service || "contract")}, ${esc(LANG_NAME[m.lang] || m.kind)}</span>`;
+      li.addEventListener("mousedown", (e) => { e.preventDefault(); pick(i); });
+      return li;
+    }));
+    list.classList.toggle("open", items.length > 0);
+    box.setAttribute("aria-expanded", items.length > 0 ? "true" : "false");
+  };
+  const pick = (i) => { const m = items[i]; if (!m) return; input.value = m.qname; close(); selectSymbol({ id: m.id }); };
+  input.addEventListener("input", () => {
+    clearTimeout(timer);
+    const v = input.value.trim();
+    if (!v) { items = []; render(); return; }
+    timer = setTimeout(async () => { items = (await api(`/api/search?q=${encodeURIComponent(v)}`)).matches; idx = 0; render(); }, 110);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") { idx = Math.min(items.length - 1, idx + 1); render(); e.preventDefault(); }
+    else if (e.key === "ArrowUp") { idx = Math.max(0, idx - 1); render(); e.preventDefault(); }
+    else if (e.key === "Enter") { pick(Math.max(0, idx)); e.preventDefault(); }
+    else if (e.key === "Escape") close();
+  });
+  input.addEventListener("blur", () => setTimeout(close, 120));
+})();
+
+// ---------------------------------------------------------------- map clicks
+function onMapActivate(e) {
+  const row = e.target.closest(".row");
+  if (!row) return;
+  selectSymbol({ id: row.dataset.id });
+}
+$("map").addEventListener("click", onMapActivate);
+$("map").addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onMapActivate(e); } });
+
+// ---------------------------------------------------------------- live updates
+let toastTimer = null;
+function toast(html) {
+  const t = $("toast");
+  t.innerHTML = html; t.classList.add("show");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove("show"), 4200);
+}
+
+function renderStatus() {
+  const s = state.graph.stats;
+  $("stat-graph").innerHTML = `<strong>${s.nodes}</strong> symbols, <strong>${s.edges}</strong> edges, <strong>${s.bridges}</strong> cross-language bridges`;
+  const lu = state.graph.last_update;
+  $("stat-live").innerHTML = lu ? `Last save re-indexed in <strong>${lu.total_ms} ms</strong>` : `Indexed in <strong>${s.initial_ms} ms</strong>, watching for saves`;
+}
+
+async function loadGraph() {
+  state.graph = await api("/api/graph");
+  const names = state.graph.services.map((s) => s.name);
+  $("repo").textContent = `${names.length} services, ${state.graph.store}`;
+  state.geo = layout(state.graph);
+  drawMap();
+  renderStatus();
+}
+
+function connectEvents() {
+  const es = new EventSource("/api/events");
+  es.addEventListener("update", async (ev) => {
+    const u = JSON.parse(ev.data);
+    await loadGraph();
+    $("stat-live").classList.add("pulse");
+    setTimeout(() => $("stat-live").classList.remove("pulse"), 1500);
+    const files = u.files.map((f) => `<code>${esc(fileName(f))}</code>`).join(", ");
+    toast(`${files} saved. ${u.graph_writes} graph writes${u.bridge_writes ? `, ${u.bridge_writes} bridge changes` : ""}, ${u.total_ms} ms`);
+    for (const n of state.graph.nodes) {
+      if (n.file && u.files.includes(n.file)) document.querySelector(`#map [data-id="${n.id}"]`)?.classList.add("flash");
+    }
+    if (state.seed) await selectSymbol(state.seed, { animate: false, keepDelta: true });
+  });
+}
+
+window.addEventListener("resize", () => state.geo && fit());
+(async function main() {
+  await loadGraph();
+  fit();
+  renderEmpty();
+  connectEvents();
+  const pre = new URLSearchParams(location.search).get("symbol");
+  if (pre) selectSymbol({ symbol: pre });
+})();
+</script>
+</body>
+</html>

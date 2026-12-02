@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/blaster-core", "crates/blaster-cli", "crates/blaster-relate", "crates/blaster-extract"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Distribution build (tools/build-release.*): smallest, fastest binary.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+strip = true

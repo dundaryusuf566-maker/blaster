@@ -1,0 +1,17 @@
+[package]
+name = "blaster-cli"
+description = "Command-line front end for Blaster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "blaster"
+path = "src/main.rs"
+
+[dependencies]
+blaster-core = { path = "../blaster-core" }
+blaster-extract = { path = "../blaster-extract" }
+blaster-relate = { path = "../blaster-relate" }
+serde_json = "1"
+relate = "1"

@@ -1,0 +1,83 @@
+name: Blaster blast radius
+description: Comment the cross-language impact of a pull request (Go, TypeScript, Python, Rust; HTTP, topics, JSON field names).
+branding:
+  icon: target
+  color: orange
+
+inputs:
+  base:
+    description: Git revision to compare with (its merge base with HEAD is used).
+    default: origin/${{ github.base_ref }}
+  path:
+    description: Directory to index (repository root by default).
+    default: .
+  fail-on-untouched:
+    description: Fail the check when a precise hit is not part of the change.
+    default: "false"
+  comment:
+    description: Post (and update) a PR comment with the report.
+    default: "true"
+  version:
+    description: Blaster release to download (e.g. v0.1.0). Empty = build from this action's source.
+    default: ""
+
+outputs:
+  untouched-precise:
+    description: Number of precise hits the change does not touch.
+    value: ${{ steps.diff.outputs.untouched }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blaster (release)
+      if: inputs.version != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh release download "${{ inputs.version }}" --repo "${{ github.action_repository }}" --pattern '*linux*.tar.gz' --dir "$RUNNER_TEMP/blaster"
+        tar -xzf "$RUNNER_TEMP"/blaster/*.tar.gz -C "$RUNNER_TEMP/blaster"
+        echo "BLASTER=$(ls "$RUNNER_TEMP"/blaster/*/blaster)" >> "$GITHUB_ENV"
+    - name: Rust toolchain
+      if: inputs.version == ''
+      uses: dtolnay/rust-toolchain@stable
+    - name: Install Blaster (from source)
+      if: inputs.version == ''
+      shell: bash
+      run: |
+        cargo build --release --locked -p blaster-cli --manifest-path "${{ github.action_path }}/Cargo.toml" --target-dir "$RUNNER_TEMP/blaster-target"
+        echo "BLASTER=$RUNNER_TEMP/blaster-target/release/blaster" >> "$GITHUB_ENV"
+    - name: Blast radius of this change
+      id: diff
+      shell: bash
+      run: |
+        set +e
+        "$BLASTER" diff "${{ inputs.base }}" --repo "${{ inputs.path }}" --out "$RUNNER_TEMP/blaster.md" --fail-on-untouched
+        code=$?
+        set -e
+        if [ "$code" -gt 1 ]; then exit "$code"; fi
+        "$BLASTER" diff "${{ inputs.base }}" --repo "${{ inputs.path }}" --format json --out "$RUNNER_TEMP/blaster.json"
+        echo "untouched=$(jq .untouched_precise "$RUNNER_TEMP/blaster.json")" >> "$GITHUB_OUTPUT"
+        cat "$RUNNER_TEMP/blaster.md" >> "$GITHUB_STEP_SUMMARY"
+    - name: Comment on the pull request
+      if: inputs.comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        # One comment per PR, updated on every push (found by a hidden marker).
+        marker='<!-- blaster-impact-report -->'
+        { echo "$marker"; cat "$RUNNER_TEMP/blaster.md"; } > "$RUNNER_TEMP/comment.md"
+        id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n1)
+        if [ -n "$id" ]; then
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$RUNNER_TEMP/comment.md" > /dev/null
+        else
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+        fi
+    - name: Gate
+      if: inputs.fail-on-untouched == 'true' && steps.diff.outputs.untouched != '0'
+      shell: bash
+      run: |
+        echo "::error::${{ steps.diff.outputs.untouched }} precise blast-radius hit(s) are not part of this change"
+        exit 1

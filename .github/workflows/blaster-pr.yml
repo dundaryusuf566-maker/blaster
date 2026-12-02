@@ -1,0 +1,23 @@
+# Blaster on its own pull requests (dogfooding: the repository is four Rust
+# crates plus the polyglot example). Other repositories use the action the
+# same way: `uses: <owner>/blaster@v0.1.0`.
+name: Blast radius
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  impact:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: ./
+        with:
+          base: origin/${{ github.base_ref }}
+          path: .

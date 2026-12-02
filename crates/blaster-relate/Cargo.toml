@@ -1,0 +1,15 @@
+[package]
+name = "blaster-relate"
+description = "Relate (Neo4j embedded graph DB) backend for Blaster"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blaster-core = { path = "../blaster-core" }
+relate = "1"
+serde_json = "1"
+
+[[example]]
+name = "relate_bench"
+path = "examples/relate_bench.rs"
