@@ -2,9 +2,43 @@
 
 Reproduce: `cargo run --release -p blaster-cli -- bench-e2e --domains 12 --edits 300 --stores mem,relate-file`
 
-The Windows numbers below are the reference. The earlier runs on two machines, without the Java services, are kept for comparison.
+The Windows numbers below are the reference; the newest run comes first. The earlier runs on two machines, without the Java services, are kept for comparison.
 
-## Windows laptop, 5 languages (release `blaster.exe` from `tools\build-release.ps1`), 2026-12-02
+## Windows laptop after the scale work, 2026-12-02
+
+`bench-e2e --domains 12 --edits 100 --stores mem,relate,relate-file`, release build, same repository as the next section (60 services, 1,872 files, ~121k lines, 180 ground-truth expectations). Compared with the run below: first parse 1.7 s → 0.85 s (parallel), new field 19 ms → 3.5 ms (MemStore) and 23 ms → 8.7 ms (Relate), wire contract change 7.3 ms → 0.81 ms and 17 ms → 11.8 ms (incremental linking).
+
+#### Initial index and correctness
+
+| Store | Parse + extract | Store writes | Contract link | Nodes | Edges | Bridges | Unresolved | Recall (PRECISE) | Heuristic tier | Cross-domain leaks |
+|---|---|---|---|---|---|---|---|---|---|---|
+| MemStore (in-memory) | 824 ms | 50 ms | 9 ms | 19692 | 22404 | 1836 | 0 | 540/540 (100.0%) | 36/36 | 0 |
+| Relate (in-memory) | 853 ms | 4274 ms | 259 ms | 19692 | 22404 | 1836 | 0 | 540/540 (100.0%) | 36/36 | 0 |
+| Relate (durable .rl file) | 829 ms | 4305 ms | 337 ms | 19692 | 22404 | 1836 | 0 | 540/540 (100.0%) | 36/36 | 0 |
+
+#### Save → fresh answer (parse + diff + store + re-link)
+
+| Store | Edit | Count | p50 | p95 | Graph writes / save | Files re-extracted / save |
+|---|---|---|---|---|---|---|
+| MemStore (in-memory) | body edit | 80 | 0.73 ms | 0.90 ms | 1.0 | 1.0 |
+| MemStore (in-memory) | new field (declaration) | 15 | 3.54 ms | 3.92 ms | 3.0 | 39.0 |
+| MemStore (in-memory) | wire contract change | 5 | 0.81 ms | 0.87 ms | 20.0 | 1.0 |
+| Relate (in-memory) | body edit | 80 | 1.50 ms | 2.03 ms | 1.0 | 1.0 |
+| Relate (in-memory) | new field (declaration) | 15 | 5.76 ms | 6.52 ms | 3.0 | 39.0 |
+| Relate (in-memory) | wire contract change | 5 | 5.33 ms | 6.44 ms | 20.0 | 1.0 |
+| Relate (durable .rl file) | body edit | 80 | 4.13 ms | 5.32 ms | 1.0 | 1.0 |
+| Relate (durable .rl file) | new field (declaration) | 15 | 8.73 ms | 9.57 ms | 3.0 | 39.0 |
+| Relate (durable .rl file) | wire contract change | 5 | 11.79 ms | 12.29 ms | 20.0 | 1.0 |
+
+#### Blast-radius query
+
+| Store | p50 | p95 |
+|---|---|---|
+| MemStore (in-memory) | 0.05 ms | 0.21 ms |
+| Relate (in-memory) | 4.55 ms | 17.44 ms |
+| Relate (durable .rl file) | 4.81 ms | 17.72 ms |
+
+## Windows laptop, 5 languages, before the scale work (release `blaster.exe` from `tools\build-release.ps1`), 2026-12-02
 
 Synthetic polyglot monorepo: 60 services (Go, TypeScript, Python, Rust, Java), 1,872 source files, ~121k lines; 180 ground-truth expectations.
 

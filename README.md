@@ -147,10 +147,11 @@ release `blaster.exe`:
 |---|---|---|
 | Recall of must-change symbols | 540/540 (100%) | 540/540 (100%) |
 | Impacts leaking into unrelated services | 0 | 0 |
-| Initial index (parse + store + link) | 1.7 s | 6.2 s |
-| Save → fresh answer, body edit (p50 / p95) | 0.70 / 0.77 ms | 3.7 / 4.4 ms |
-| Save → fresh answer, new field (p50) | 19 ms | 23 ms |
-| Blast-radius query (p50 / p95) | 0.04 / 0.21 ms | 4.5 / 16 ms |
+| Initial index (parse + store + link) | 0.9 s | 5.5 s |
+| Save → fresh answer, body edit (p50 / p95) | 0.73 / 0.90 ms | 4.1 / 5.3 ms |
+| Save → fresh answer, new field (p50) | 3.5 ms | 8.7 ms |
+| Save → fresh answer, wire contract change (p50) | 0.81 ms | 11.8 ms |
+| Blast-radius query (p50 / p95) | 0.05 / 0.21 ms | 4.8 / 17.7 ms |
 
 At **one million lines** (500 services, 15,600 files; Linux VM with 2 vCPU)
 every answer is still right (4,500/4,500, 0 leaks):
@@ -199,7 +200,7 @@ API and waits for the live event after a file save.
 ## Use it from an AI agent (MCP)
 
 `blaster serve <REPO> [--store graph.rl]` is a Model Context Protocol server
-over stdio. A polling watcher re-indexes every saved file, so answers always
+over stdio. A file watcher (OS events, polling fallback) re-indexes every saved file, so answers always
 reflect the code on disk.
 
 | Tool | What the agent gets |
@@ -342,7 +343,7 @@ Measured, not guessed:
 - [x] **Core**: CPG schema, stable IDs, incremental store with self-healing edges, contract linker, blast-radius engine, ground-truth suite, benchmark
 - [x] **RelateStore**: minimal-diff writes in one transaction, all reads via Cypher, durable `.rl`, verified equivalent to `MemStore`
 - [x] **Extractors** (tree-sitter, two-pass with per-service symbol tables): Go, TypeScript/TSX, Python, Rust — reproduce `demo.rs` exactly
-- [x] **Watcher**: dependency-free polling, per-file re-parse, service-wide re-resolve only when declarations change
+- [x] **Watcher**: OS file events with a polling fallback, per-file re-parse, service-wide re-resolve only when declarations change
 - [x] **MCP server**: `blast_radius`, `impact_of_change`, `find_symbol` (vector index), `explain_path`, `list_contracts`, `graph_stats`
 - [x] **Visualisation**: live web map with blast-wave animation and save-time diff (`blaster ui`)
 - [x] Re-link only when a contract-touching file changes, from the write mirror (Relate body edit 268 ms → 2.3 ms on the cloud VM)
@@ -351,7 +352,8 @@ Measured, not guessed:
 - [x] **PR mode** (`blaster diff`, GitHub Action with a self-updating comment) and CI on Windows and Linux (release builds for macOS too)
 - [x] **Neo4j**: `:AFFECTS` relationships, documented and tested Cypher, read-only `cypher` MCP tool, Browser / Aura flow
 - [x] **gRPC / protobuf** contracts and generated code; HTTP servers and clients in Go, TypeScript, Python and Java, actix / rocket servers in Rust; checked on the OpenTelemetry Demo
-- [ ] Next: OS file events, parallel parsing, incremental re-linking (see Limits); OpenAPI; C#, Kotlin
+- [x] **Scale**: incremental contract linking, parallel parsing, OS file events, bounded initial transactions; checked at one million lines
+- [ ] Next: OpenAPI, GraphQL; C#, Kotlin; a faster first write and reopen of very large durable stores
 
 ## Layout
 
