@@ -5,6 +5,7 @@ use crate::symbols::{Decls, SymbolTable};
 use crate::{declare_file, extract_file, lang_of_path};
 use blaster_core::model::Lang;
 use blaster_core::store::FileFragment;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -33,7 +34,8 @@ impl Service {
     }
 }
 
-const SKIP_DIRS: &[&str] = &["node_modules", "target", "vendor", ".git", "dist", "build", "__pycache__", ".venv", "venv"];
+/// Directories never indexed (dependencies, build output, virtualenvs).
+pub const SKIP_DIRS: &[&str] = &["node_modules", "target", "vendor", ".git", "dist", "build", "__pycache__", ".venv", "venv"];
 
 /// Find service roots by their manifests.
 pub fn discover_services(repo: &Path) -> std::io::Result<Vec<Service>> {
@@ -144,11 +146,12 @@ impl Indexer {
                 }
             }
         }
-        let keys: Vec<String> = ix.sources.keys().cloned().collect();
-        for f in keys {
-            let (si, src) = &ix.sources[&f];
-            let decls = declare_file(&ix.services[*si], &f, src);
-            let si = *si;
+        // Declarations of every file in parallel, recorded in file order.
+        let declared: Vec<(String, usize, Decls)> = {
+            let files: Vec<(&String, &(usize, String))> = ix.sources.iter().collect();
+            files.par_iter().map(|(f, (si, src))| ((*f).clone(), *si, declare_file(&ix.services[*si], f, src))).collect()
+        };
+        for (f, si, decls) in declared {
             ix.declare(si, &f, decls);
         }
         Ok(ix)
@@ -195,8 +198,11 @@ impl Indexer {
         Some(extract_file(&self.services[*si], &self.symbols[*si], file, src))
     }
 
+    /// Fragments of every file, extracted in parallel (files are independent
+    /// once the symbol tables are built), in file order.
     pub fn extract_all(&self) -> Vec<FileFragment> {
-        self.sources.keys().filter_map(|f| self.extract(f)).collect()
+        let files: Vec<&String> = self.sources.keys().collect();
+        files.par_iter().filter_map(|f| self.extract(f)).collect()
     }
 
     /// A file was saved (`Some(src)`) or deleted (`None`). Returns the
@@ -229,7 +235,8 @@ impl Indexer {
             // A changed proto contract can change resolution in every service.
             let all = self.services[si].lang == Lang::Proto;
             let files: Vec<String> = self.sources.iter().filter(|(_, (s, _))| all || *s == si).map(|(f, _)| f.clone()).collect();
-            out.extend(files.iter().filter_map(|f| self.extract(f)));
+            let frags: Vec<FileFragment> = files.par_iter().filter_map(|f| self.extract(f)).collect();
+            out.extend(frags);
         } else if let Some(f) = self.extract(file) {
             out.push(f);
         }

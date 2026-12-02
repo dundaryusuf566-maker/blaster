@@ -25,7 +25,13 @@ pub fn run(engine: Engine, mut watcher: Watcher, port: u16, poll_ms: u64) {
     let addr = listener.local_addr().expect("local addr");
     let init = engine.initial.clone();
     println!("Blaster UI: http://{addr}");
-    eprintln!("[blaster] indexed {} files in {:.1} ms, store: {}", init.fragments, init.total_us() as f64 / 1000.0, engine.store.describe());
+    eprintln!(
+        "[blaster] indexed {} files in {:.1} ms, store: {}, changes: {}",
+        init.fragments,
+        init.total_us() as f64 / 1000.0,
+        engine.store.describe(),
+        watcher.mode()
+    );
     let _ = std::io::stdout().flush();
 
     let shared = Arc::new(Mutex::new(engine));

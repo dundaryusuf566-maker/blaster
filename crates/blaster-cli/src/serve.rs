@@ -27,14 +27,15 @@ are connected, `list_contracts` for the service map. The graph re-indexes on eve
 pub fn run(engine: Engine, mut watcher: Watcher, poll_ms: u64) {
     let init = engine.initial.clone();
     eprintln!(
-        "[blaster] indexed {} files in {:.1} ms ({} services, {} nodes, {} edges, {} bridges) – store: {}",
+        "[blaster] indexed {} files in {:.1} ms ({} services, {} nodes, {} edges, {} bridges) – store: {}, changes: {}",
         init.fragments,
         init.total_us() as f64 / 1000.0,
         engine.ix.services.len(),
         engine.store.node_count(),
         engine.store.edge_count(),
         engine.bridge_count(),
-        engine.store.describe()
+        engine.store.describe(),
+        watcher.mode()
     );
     let shared = Arc::new(Mutex::new(engine));
 

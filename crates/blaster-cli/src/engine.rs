@@ -2,10 +2,10 @@
 //! dependency-free polling file watcher. Shared by `blaster serve` (MCP) and
 //! `blaster watch`.
 
-use blaster_core::contract::{derive_bridges, link_contracts, LINKER_OWNER};
-use blaster_core::model::{Edge, EdgeKind, Node, NodeId, NodeKind};
+use blaster_core::contract::{Linker, LINKER_OWNER};
+use blaster_core::model::{Edge, EdgeKey, EdgeKind, Node, NodeId, NodeKind};
 use blaster_core::store::{FileFragment, GraphStore, MemStore, ReplaceStats};
-use blaster_extract::{list_source_files, read_source, Indexer};
+use blaster_extract::{list_source_files, read_source, Indexer, SKIP_DIRS};
 use blaster_relate::RelateStore;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -61,19 +61,39 @@ impl GraphStore for Backend {
     fn replace_owned_edges(&mut self, owner: &str, edges: Vec<Edge>) -> ReplaceStats {
         delegate!(self, s => s.replace_owned_edges(owner, edges))
     }
+    fn patch_owned_edges(&mut self, owner: &str, put: Vec<Edge>, drop: Vec<EdgeKey>) -> ReplaceStats {
+        delegate!(self, s => s.patch_owned_edges(owner, put, drop))
+    }
 }
 
 impl Backend {
     /// Re-derive the cross-language bridges. For Relate the derivation reads
     /// the write mirror (memory speed) and only the resulting diff is written.
-    pub fn relink(&mut self) -> ReplaceStats {
+    /// The in-memory graph derivations read from (MemStore itself, or the
+    /// Relate store's write mirror).
+    pub fn graph(&self) -> &MemStore {
         match self {
-            Backend::Mem(m) => link_contracts(m.as_mut()),
-            Backend::Relate(r) => {
-                let edges = derive_bridges(r.mirror());
-                r.replace_owned_edges(LINKER_OWNER, edges)
-            }
+            Backend::Mem(m) => m,
+            Backend::Relate(r) => r.mirror(),
         }
+    }
+
+    /// Re-derive every bridge (initial index).
+    pub fn relink_all(&mut self, linker: &mut Linker) -> ReplaceStats {
+        let edges = linker.rebuild(self.graph());
+        self.replace_owned_edges(LINKER_OWNER, edges)
+    }
+
+    /// Re-derive only the bridges of `contracts`.
+    pub fn relink(&mut self, linker: &mut Linker, contracts: &BTreeSet<NodeId>) -> ReplaceStats {
+        let t = Instant::now();
+        let (put, drop) = linker.update(self.graph(), contracts);
+        let derive = t.elapsed();
+        let r = self.patch_owned_edges(LINKER_OWNER, put, drop);
+        if std::env::var_os("BLASTER_TRACE").is_some() {
+            eprintln!("[trace] relink {} contract(s): derive {:?}, store {:?}", contracts.len(), derive, t.elapsed() - derive);
+        }
+        r
     }
 
     pub fn describe(&self) -> &'static str {
@@ -151,6 +171,8 @@ pub struct Engine {
     /// Files whose current fragment can influence a bridge (fields, payloads,
     /// contracts). Only a change to one of these re-runs the linker.
     contract_files: HashSet<String>,
+    /// Bridges per contract, so a save re-derives only the contracts it touches.
+    linker: Linker,
 }
 
 /// Can this fragment change a cross-language bridge?
@@ -179,8 +201,8 @@ impl Engine {
                 let mut r = RelateStore::open(p).map_err(|e| format!("open relate store {p}: {e}"))?;
                 // Drop files that disappeared while we were not running.
                 let live: BTreeSet<&String> = files.iter().collect();
-                let stale: BTreeSet<String> =
-                    NodeKind::ALL.into_iter().flat_map(|k| r.nodes_of_kind(k)).filter_map(|n| n.file).filter(|f| !live.contains(f)).collect();
+                // From the hydrated mirror: no query round trips.
+                let stale: BTreeSet<String> = r.mirror().all_nodes().into_iter().filter_map(|n| n.file).filter(|f| !live.contains(f)).collect();
                 for f in stale {
                     writes += r.remove_file(&f).writes();
                 }
@@ -205,9 +227,10 @@ impl Engine {
             last: None,
             updates: 0,
             contract_files,
+            linker: Linker::default(),
         };
         let t = Instant::now();
-        let link = engine.store.relink();
+        let link = engine.store.relink_all(&mut engine.linker);
         engine.initial = UpdateReport {
             fragments: files.len(),
             files,
@@ -234,19 +257,35 @@ impl Engine {
         let fragments = frags.len();
         let mut writes = 0;
         let mut relink = false;
+        // Nodes whose bridges may change: what the files owned before and own now.
+        let mut touched: Vec<NodeId> = Vec::new();
+        let mut affected: BTreeSet<NodeId> = BTreeSet::new();
         for f in frags {
             let touches = touches_contracts(&f);
-            relink |= touches || self.contract_files.contains(&f.file);
+            let relevant = touches || self.contract_files.contains(&f.file);
+            relink |= relevant;
             if touches {
                 self.contract_files.insert(f.file.clone());
             } else {
                 self.contract_files.remove(&f.file);
             }
+            if relevant {
+                let mut ids = self.store.graph().file_touched_ids(&f.file);
+                ids.extend(f.nodes.iter().map(|n| n.id));
+                ids.extend(f.edges.iter().flat_map(|e| [e.src, e.dst]));
+                affected.extend(Linker::affected(self.store.graph(), ids.iter().copied()));
+                touched.extend(ids);
+            }
             writes += self.store.replace_file(f).writes();
         }
         let store_us = t.elapsed().as_micros();
         let t = Instant::now();
-        let link = if relink { self.store.relink() } else { ReplaceStats::default() };
+        let link = if relink {
+            affected.extend(Linker::affected(self.store.graph(), touched));
+            self.store.relink(&mut self.linker, &affected)
+        } else {
+            ReplaceStats::default()
+        };
         let r = UpdateReport {
             files,
             fragments,
@@ -308,19 +347,44 @@ pub fn guarded<R>(what: &str, f: impl FnOnce() -> R) -> Result<R, String> {
 
 // ---------------------------------------------------------------- watcher
 
-/// Polling watcher: no OS-specific dependencies, works on Windows, macOS,
-/// Linux, network drives and containers. Cost per tick = one directory walk
-/// plus a `stat` per source file.
+/// Detects saved / created / deleted source files.
+///
+/// Uses the operating system's file events (inotify, ReadDirectoryChangesW,
+/// FSEvents via `notify`), so a tick costs nothing when nothing changed and
+/// only the touched files are stat'ed. Falls back to polling metadata (one
+/// directory walk + a `stat` per source file per tick) where events are not
+/// available: some network drives and containers. Event bursts, overflows
+/// and directory renames trigger one full rescan, so no change is lost.
 pub struct Watcher {
     root: PathBuf,
     seen: HashMap<String, (SystemTime, u64)>,
+    events: Option<(notify::RecommendedWatcher, std::sync::mpsc::Receiver<notify::Result<notify::Event>>)>,
 }
 
 impl Watcher {
     pub fn new(root: &Path) -> Watcher {
-        let mut w = Watcher { root: root.to_path_buf(), seen: HashMap::new() };
+        let mut w = Watcher { root: root.to_path_buf(), seen: HashMap::new(), events: None };
+        if std::env::var_os("BLASTER_POLL").is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Ok(mut fsw) = notify::recommended_watcher(tx) {
+                use notify::Watcher as _;
+                if fsw.watch(root, notify::RecursiveMode::Recursive).is_ok() {
+                    w.events = Some((fsw, rx));
+                }
+            }
+        }
+        // Baseline after the watch is armed: nothing saved in between is lost.
         w.seen = w.snapshot();
         w
+    }
+
+    /// `"os events"` or `"polling"`.
+    pub fn mode(&self) -> &'static str {
+        if self.events.is_some() {
+            "os events"
+        } else {
+            "polling"
+        }
     }
 
     fn snapshot(&self) -> HashMap<String, (SystemTime, u64)> {
@@ -334,8 +398,59 @@ impl Watcher {
             .collect()
     }
 
+    /// Repo-relative source path of an event path, if it is one we index.
+    fn source_path(&self, p: &Path) -> Option<String> {
+        let rel = p.strip_prefix(&self.root).ok()?.to_string_lossy().replace('\\', "/");
+        let skipped = rel.split('/').rev().skip(1).any(|seg| seg.starts_with('.') || SKIP_DIRS.contains(&seg));
+        (!skipped && blaster_extract::lang_of_path(&rel).is_some()).then_some(rel)
+    }
+
     /// Files that changed since the last poll, with their new content.
     pub fn poll(&mut self) -> Vec<(String, Option<String>)> {
+        let Some((_, rx)) = &self.events else { return self.full_scan() };
+        let mut paths: BTreeSet<String> = BTreeSet::new();
+        let mut rescan = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                Ok(ev) if !ev.need_rescan() => {
+                    for p in &ev.paths {
+                        match self.source_path(p) {
+                            Some(rel) => {
+                                paths.insert(rel);
+                            }
+                            // A directory moved or vanished: its files may have too.
+                            None if p.is_dir() || !p.exists() && p.extension().is_none() => rescan = true,
+                            None => {}
+                        }
+                    }
+                }
+                _ => rescan = true,
+            }
+        }
+        if rescan {
+            return self.full_scan();
+        }
+        let mut changes = Vec::new();
+        for rel in paths {
+            let full = self.root.join(&rel);
+            match std::fs::metadata(&full).ok().and_then(|md| Some((md.modified().ok()?, md.len()))) {
+                Some(meta) => {
+                    if self.seen.get(&rel) != Some(&meta) {
+                        self.seen.insert(rel.clone(), meta);
+                        changes.push((rel, read_source(&full).ok()));
+                    }
+                }
+                None => {
+                    if self.seen.remove(&rel).is_some() {
+                        changes.push((rel, None));
+                    }
+                }
+            }
+        }
+        changes
+    }
+
+    fn full_scan(&mut self) -> Vec<(String, Option<String>)> {
         let now = self.snapshot();
         let mut changes = Vec::new();
         for (f, meta) in &now {

@@ -8,9 +8,9 @@
 //! those types by wire name and emits `MAPS_TO` edges – the bridges that let a
 //! change in a Go struct field reach a TypeScript component.
 
-use crate::model::{Confidence, Edge, EdgeKind, Lang, Node, NodeKind};
+use crate::model::{Confidence, Edge, EdgeKey, EdgeKind, Lang, Node, NodeId, NodeKind};
 use crate::store::{in_of_kind, out_of_kind, GraphStore, ReplaceStats};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const LINKER_OWNER: &str = "pass:contract-linker";
 
@@ -83,50 +83,172 @@ pub fn link_contracts<S: GraphStore + ?Sized>(store: &mut S) -> ReplaceStats {
 }
 
 pub fn derive_bridges<S: GraphStore + ?Sized>(store: &S) -> Vec<Edge> {
-    let mut out: BTreeMap<(u64, u64), Edge> = BTreeMap::new();
     let contracts = store.nodes_of_kind(NodeKind::Endpoint).into_iter().chain(store.nodes_of_kind(NodeKind::Topic));
+    merge(contracts.flat_map(|c| bridges_for(store, &c)))
+}
 
-    for c in contracts {
-        // Every type carried by this contract, from any service/language.
-        // Keep the edge confidence: a bridge is never more certain than the
-        // weakest evidence that both types really travel on this contract.
-        let mut payloads: Vec<(Node, Confidence)> =
-            out_of_kind(store, c.id, EdgeKind::Payload).into_iter().filter_map(|e| store.node(e.dst).map(|n| (n, e.confidence))).collect();
-        payloads.sort_by_key(|(n, c)| (n.id, *c));
-        payloads.dedup_by_key(|(n, _)| n.id);
+/// Bridges contributed by one contract: fields of every pair of payload types
+/// (from different services or languages) matched by wire name.
+fn bridges_for<S: GraphStore + ?Sized>(store: &S, c: &Node) -> Vec<Edge> {
+    let mut out = Vec::new();
+    // Every type carried by this contract, from any service/language.
+    // Keep the edge confidence: a bridge is never more certain than the
+    // weakest evidence that both types really travel on this contract.
+    let mut payloads: Vec<(Node, Confidence)> =
+        out_of_kind(store, c.id, EdgeKind::Payload).into_iter().filter_map(|e| store.node(e.dst).map(|n| (n, e.confidence))).collect();
+    payloads.sort_by_key(|(n, c)| (n.id, *c));
+    payloads.dedup_by_key(|(n, _)| n.id);
+    let fields: Vec<Vec<Node>> = payloads.iter().map(|(t, _)| fields_of(store, t)).collect();
 
-        for i in 0..payloads.len() {
-            for j in (i + 1)..payloads.len() {
-                let ((ta, ca), (tb, cb)) = (&payloads[i], &payloads[j]);
-                let payload_conf = (*ca).max(*cb);
-                // Same language + same service = same type seen twice; not a bridge.
-                if ta.lang == tb.lang && ta.service == tb.service {
-                    continue;
-                }
-                let fa = fields_of(store, ta);
-                let fb = fields_of(store, tb);
-                for a in &fa {
-                    // Prefer an exact wire match over a heuristic one.
-                    let best = fb.iter().filter_map(|b| match_fields(a, b).map(|(c, why)| (c, why, b))).min_by_key(|(c, _, _)| *c);
-                    if let Some((field_conf, why, b)) = best {
-                        // Ord on Confidence: Exact < Contract < ... ; max = weakest.
-                        let conf = field_conf.max(payload_conf);
-                        let (s, d) = if a.id < b.id { (a, b) } else { (b, a) };
-                        let key = (s.id.0, d.id.0);
-                        let e = Edge::new(s.id, d.id, EdgeKind::MapsTo, conf, LINKER_OWNER).with_evidence(format!("{} via {}", why, c.qualified_name));
-                        // Keep the strongest evidence if several contracts agree.
-                        match out.get(&key) {
-                            Some(old) if old.confidence <= e.confidence => {}
-                            _ => {
-                                out.insert(key, e);
-                            }
-                        }
-                    }
+    for i in 0..payloads.len() {
+        for j in (i + 1)..payloads.len() {
+            let ((ta, ca), (tb, cb)) = (&payloads[i], &payloads[j]);
+            let payload_conf = (*ca).max(*cb);
+            // Same language + same service = same type seen twice; not a bridge.
+            if ta.lang == tb.lang && ta.service == tb.service {
+                continue;
+            }
+            for a in &fields[i] {
+                // Prefer an exact wire match over a heuristic one.
+                let best = fields[j].iter().filter_map(|b| match_fields(a, b).map(|(c, why)| (c, why, b))).min_by_key(|(c, _, _)| *c);
+                if let Some((field_conf, why, b)) = best {
+                    // Ord on Confidence: Exact < Contract < ... ; max = weakest.
+                    let conf = field_conf.max(payload_conf);
+                    let (s, d) = if a.id < b.id { (a, b) } else { (b, a) };
+                    out.push(Edge::new(s.id, d.id, EdgeKind::MapsTo, conf, LINKER_OWNER).with_evidence(format!("{} via {}", why, c.qualified_name)));
                 }
             }
         }
     }
+    out
+}
+
+/// One bridge per field pair: the strongest evidence wins, ties go to the
+/// smallest evidence text, so the result does not depend on contract order.
+fn merge(edges: impl IntoIterator<Item = Edge>) -> Vec<Edge> {
+    let mut out: BTreeMap<(u64, u64), Edge> = BTreeMap::new();
+    for e in edges {
+        let key = (e.src.0, e.dst.0);
+        match out.get(&key) {
+            Some(old) if (old.confidence, &old.evidence) <= (e.confidence, &e.evidence) => {}
+            _ => {
+                out.insert(key, e);
+            }
+        }
+    }
     out.into_values().collect()
+}
+
+/// Incremental linker: remembers each contract's bridges and which contracts
+/// propose each field pair, so a change re-derives only the contracts it can
+/// affect (see [`Linker::affected`]) and returns only the bridges that changed.
+/// The resulting set is identical to [`derive_bridges`] on the same graph.
+#[derive(Debug, Default)]
+pub struct Linker {
+    per_contract: HashMap<NodeId, HashMap<(u64, u64), Edge>>,
+    /// field pair -> contracts proposing a bridge for it
+    by_pair: HashMap<(u64, u64), BTreeSet<NodeId>>,
+    /// current winner per field pair
+    merged: HashMap<(u64, u64), Edge>,
+}
+
+impl Linker {
+    /// Derive every contract from scratch; returns the full bridge set.
+    pub fn rebuild<S: GraphStore + ?Sized>(&mut self, store: &S) -> Vec<Edge> {
+        *self = Linker::default();
+        let all: BTreeSet<NodeId> = store.nodes_of_kind(NodeKind::Endpoint).into_iter().chain(store.nodes_of_kind(NodeKind::Topic)).map(|c| c.id).collect();
+        self.update(store, &all);
+        let mut v: Vec<Edge> = self.merged.values().cloned().collect();
+        v.sort_by_key(|e| (e.src.0, e.dst.0));
+        v
+    }
+
+    /// Re-derive `contracts` (dropping ones that no longer exist). Returns the
+    /// bridges to write and the bridges to delete.
+    pub fn update<S: GraphStore + ?Sized>(&mut self, store: &S, contracts: &BTreeSet<NodeId>) -> (Vec<Edge>, Vec<EdgeKey>) {
+        let mut dirty: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for id in contracts {
+            if let Some(old) = self.per_contract.remove(id) {
+                for k in old.keys() {
+                    if let Some(set) = self.by_pair.get_mut(k) {
+                        set.remove(id);
+                        if set.is_empty() {
+                            self.by_pair.remove(k);
+                        }
+                    }
+                    dirty.insert(*k);
+                }
+            }
+            let Some(c) = store.node(*id).filter(|n| n.kind.is_contract()) else { continue };
+            let mut mine: HashMap<(u64, u64), Edge> = HashMap::new();
+            for e in bridges_for(store, &c) {
+                let k = (e.src.0, e.dst.0);
+                match mine.get(&k) {
+                    Some(old) if (old.confidence, &old.evidence) <= (e.confidence, &e.evidence) => {}
+                    _ => {
+                        mine.insert(k, e);
+                    }
+                }
+            }
+            for k in mine.keys() {
+                self.by_pair.entry(*k).or_default().insert(*id);
+                dirty.insert(*k);
+            }
+            self.per_contract.insert(*id, mine);
+        }
+        let (mut put, mut drop) = (Vec::new(), Vec::new());
+        for k in dirty {
+            let best = self.by_pair.get(&k).and_then(|cs| {
+                cs.iter()
+                    .filter_map(|c| self.per_contract.get(c).and_then(|m| m.get(&k)))
+                    .min_by(|a, b| (a.confidence, &a.evidence).cmp(&(b.confidence, &b.evidence)))
+            });
+            match (best.cloned(), self.merged.get(&k)) {
+                (Some(e), Some(old)) if *old == e => {}
+                (Some(e), _) => {
+                    self.merged.insert(k, e.clone());
+                    put.push(e);
+                }
+                (None, Some(old)) => {
+                    drop.push(old.key());
+                    self.merged.remove(&k);
+                }
+                (None, None) => {}
+            }
+        }
+        (put, drop)
+    }
+
+    /// The current bridge set (sorted), as [`derive_bridges`] would return it.
+    pub fn bridges(&self) -> Vec<Edge> {
+        let mut v: Vec<Edge> = self.merged.values().cloned().collect();
+        v.sort_by_key(|e| (e.src.0, e.dst.0));
+        v
+    }
+
+    /// Contracts whose bridges can depend on `nodes`: the nodes that are
+    /// contracts, contracts carrying a node that is a type, and contracts
+    /// carrying the type that owns a node that is a field. Call it on the
+    /// graph before *and* after a change and re-derive the union.
+    pub fn affected<S: GraphStore + ?Sized>(store: &S, nodes: impl IntoIterator<Item = NodeId>) -> BTreeSet<NodeId> {
+        let mut out = BTreeSet::new();
+        for id in nodes {
+            let Some(n) = store.node(id) else { continue };
+            match n.kind {
+                k if k.is_contract() => {
+                    out.insert(id);
+                }
+                NodeKind::Type => out.extend(in_of_kind(store, id, EdgeKind::Payload).into_iter().map(|e| e.src)),
+                NodeKind::Field => {
+                    for owner in in_of_kind(store, id, EdgeKind::HasField) {
+                        out.extend(in_of_kind(store, owner.src, EdgeKind::Payload).into_iter().map(|e| e.src));
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
 }
 
 fn fields_of<S: GraphStore + ?Sized>(store: &S, t: &Node) -> Vec<Node> {

@@ -255,3 +255,67 @@ fn relinking_is_idempotent_and_reacts_to_contract_changes() {
 fn dump(g: &MemStore, r: &ImpactReport) -> String {
     r.hits.iter().map(|h| format!("{:.3} d{} {:<50} {}", h.confidence, h.depth, h.node.qualified_name, render_path(g, &h.path))).collect::<Vec<_>>().join("\n")
 }
+
+#[test]
+fn incremental_linker_equals_full_relink_under_random_edits() {
+    use blaster_core::contract::{derive_bridges, Linker};
+    use blaster_core::demo::edit_sequence;
+    use blaster_core::model::{EdgeKind, NodeId, NodeKind};
+    use std::collections::BTreeSet;
+
+    let original = shopfront_fragments();
+    let mut store = MemStore::new();
+    for f in original.iter().cloned() {
+        store.replace_file(f);
+    }
+    let mut linker = Linker::default();
+    let all = linker.rebuild(&store);
+    assert_eq!(all, derive_bridges(&store));
+    store.replace_owned_edges(LINKER_OWNER, all);
+
+    let picks = edit_sequence(original.len(), 400);
+    for (k, &i) in picks.iter().enumerate() {
+        let mut f = original[i].clone();
+        let fields: Vec<NodeId> = f.nodes.iter().filter(|n| n.kind == NodeKind::Field).map(|n| n.id).collect();
+        match k % 5 {
+            // a field disappears
+            0 if !fields.is_empty() => {
+                let gone = fields[k % fields.len()];
+                f.nodes.retain(|n| n.id != gone);
+                f.edges.retain(|e| e.src != gone && e.dst != gone);
+            }
+            // a wire name changes (to another field's name: creates and breaks matches)
+            1 if !fields.is_empty() => {
+                let names = ["id", "status", "total_cents", "customer_id", "currency", "renamed"];
+                for n in f.nodes.iter_mut().filter(|n| n.kind == NodeKind::Field).take(1 + k % 3) {
+                    *n = n.clone().with_prop("wire", names[(k / 5) % names.len()]);
+                }
+            }
+            // the file stops carrying payloads
+            2 => f.edges.retain(|e| e.kind != EdgeKind::Payload),
+            // the file is deleted
+            3 => {
+                f.nodes.clear();
+                f.edges.clear();
+            }
+            // back to the original
+            _ => {}
+        }
+        let mut ids: Vec<NodeId> = store.file_touched_ids(&f.file);
+        ids.extend(f.nodes.iter().map(|n| n.id));
+        ids.extend(f.edges.iter().flat_map(|e| [e.src, e.dst]));
+        let mut affected: BTreeSet<NodeId> = Linker::affected(&store, ids.iter().copied());
+        store.replace_file(f);
+        affected.extend(Linker::affected(&store, ids));
+        let (put, drop) = linker.update(&store, &affected);
+        assert_eq!(linker.bridges(), derive_bridges(&store), "edit {k} on file {i}");
+        // The delta, applied to the store, gives the same edges as a full relink.
+        store.patch_owned_edges(LINKER_OWNER, put, drop);
+        let in_store: Vec<_> = store.all_edges().into_iter().filter(|e| e.kind == EdgeKind::MapsTo).map(|e| (e.src, e.dst, e.confidence, e.evidence)).collect();
+        let expected: Vec<_> = derive_bridges(&store).into_iter().map(|e| (e.src, e.dst, e.confidence, e.evidence)).collect();
+        let (mut a, mut b) = (in_store, expected);
+        a.sort_by_key(|x| (x.0, x.1));
+        b.sort_by_key(|x| (x.0, x.1));
+        assert_eq!(a, b, "store after patch, edit {k}");
+    }
+}

@@ -180,7 +180,7 @@ fn watch_cmd(args: &[String]) {
         }
     };
     show(&eng);
-    println!("watching for changes (Ctrl+C to stop)...");
+    println!("watching for changes with {} (Ctrl+C to stop)...", w.mode());
     loop {
         std::thread::sleep(std::time::Duration::from_millis(poll));
         let changes = w.poll();

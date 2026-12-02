@@ -15,3 +15,4 @@ blaster-extract = { path = "../blaster-extract" }
 blaster-relate = { path = "../blaster-relate" }
 serde_json = "1"
 relate = "1"
+notify = "9.0.0"

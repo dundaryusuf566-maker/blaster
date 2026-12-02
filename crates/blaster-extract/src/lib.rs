@@ -25,7 +25,7 @@ pub mod symbols;
 mod typescript;
 mod util;
 
-pub use project::{discover_services, list_source_files, read_source, Indexer, Service};
+pub use project::{discover_services, list_source_files, read_source, Indexer, Service, SKIP_DIRS};
 
 use blaster_core::model::Lang;
 use blaster_core::store::FileFragment;

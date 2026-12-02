@@ -152,12 +152,35 @@ release `blaster.exe`:
 | Save → fresh answer, new field (p50) | 19 ms | 23 ms |
 | Blast-radius query (p50 / p95) | 0.04 / 0.21 ms | 4.5 / 16 ms |
 
-At **one million lines** (500 services, 15,600 files, Linux VM with 2 vCPU) every
-answer is still right (4,500/4,500, 0 leaks); a body edit is answered in
-0.65 ms (MemStore) / 2.6 ms (Relate), a blast-radius query in 0.16 / 10.6 ms,
-the first index takes 8 s / 74 s, and the process peaks at 1.3 GB. What grows
-with size is a contract change (~90 ms, the linker re-derives all bridges) —
-see [Limits](#limits).
+At **one million lines** (500 services, 15,600 files; Linux VM with 2 vCPU)
+every answer is still right (4,500/4,500, 0 leaks):
+
+| 1M lines | MemStore | Relate (durable `.rl`) |
+|---|---|---|
+| First index (parse + store + link) | 4.9 s | 63 s |
+| Reopen an existing store | – | 19 s |
+| Save → fresh answer, body edit (p50) | 0.57 ms | 2.7 ms |
+| Save → fresh answer, wire contract change (p50) | 0.92 ms | 10.6 ms |
+| Save → fresh answer, new field (p50, re-extracts the service) | 8.0 ms | 13.8 ms |
+| Blast-radius query (p50) | 0.13 ms | 11 ms |
+
+What made that possible, measured on the same repository:
+
+- **Incremental contract linking.** A save re-derives only the contracts it can
+  affect and writes only the bridges that changed: a wire contract change went
+  from 82 ms to 0.92 ms. A property test applies 400 random edits (fields
+  removed, wire names swapped, payloads dropped, files deleted) and requires
+  the incremental result to equal a full re-link after every one; it found a
+  real bug on the way (payload edges a file owns between nodes it does not).
+- **Parallel parsing** (`rayon`): files are independent once the symbol tables
+  exist; the first index went from 8.3 s to 4.9 s on 2 cores and scales with
+  the core count.
+- **OS file events** (`notify`: inotify, ReadDirectoryChangesW, FSEvents)
+  instead of re-walking the tree every tick; polling remains as a fallback
+  (`BLASTER_POLL=1`, network drives) and bursts or overflows trigger one
+  rescan.
+- **Bounded transactions** for the first write of a large store (a single one
+  exceeded Relate's 256 MiB WAL budget at this size).
 
 ## See it
 
@@ -305,11 +328,10 @@ Next.js routes behind a wrapper, Locust, a Go HTTP client, actix-web).
 
 ## Limits
 
-Measured, not guessed — these are the next things to fix for very large repos:
+Measured, not guessed:
 
-- **Contract changes re-link the whole graph** (6 ms at 120k lines, ~90 ms at 1M). Body edits stay constant (<1 ms / ~3 ms).
-- **The watcher polls** file metadata (~20 ms per pass over 16k files on Linux). OS file events would make it free.
-- **Parsing is single-threaded** (~7.5 s per million lines). Files are independent, so it parallelises cleanly.
+- **A new field re-extracts its whole service** (its declarations changed, so resolution may change anywhere in it): ~8 ms at 1M lines, growing with the size of that one service.
+- **The durable store's first write** is the slow step at scale (~60 s per million lines); reopening an existing store takes ~19 s, after which every save is milliseconds.
 - **Memory** is about 1.3 GB per million lines with the Relate store; beyond a few million lines, one store per service group is the way.
 - **Contracts** are HTTP routes, message topics, JSON field names and gRPC / protobuf. OpenAPI, GraphQL and SQL schemas are not linked yet; topic names computed at run time (environment variables) are not resolved; calls through interfaces / dependency injection resolve only to concrete types.
 - **Languages**: Go, TypeScript / JavaScript, Python, Rust, Java. C#, Kotlin, C++, Ruby and PHP services are invisible (their contracts show one side only).
@@ -326,7 +348,7 @@ Measured, not guessed — these are the next things to fix for very large repos:
 - [x] Re-link only when a contract-touching file changes, from the write mirror (Relate body edit 268 ms → 2.3 ms on the cloud VM)
 - [x] Large-scale end-to-end benchmark with ground truth (`bench-e2e`) and one-command release builds
 - [x] **Java** (Spring MVC / WebFlux clients, Feign, JAX-RS, Jackson, Kafka / Rabbit / JMS listeners), in the demo and the benchmark
-- [x] **PR mode** (`blaster diff`, GitHub Action with a self-updating comment) and CI on Windows / Linux / macOS
+- [x] **PR mode** (`blaster diff`, GitHub Action with a self-updating comment) and CI on Windows and Linux (release builds for macOS too)
 - [x] **Neo4j**: `:AFFECTS` relationships, documented and tested Cypher, read-only `cypher` MCP tool, Browser / Aura flow
 - [x] **gRPC / protobuf** contracts and generated code; HTTP servers and clients in Go, TypeScript, Python and Java, actix / rocket servers in Rust; checked on the OpenTelemetry Demo
 - [ ] Next: OS file events, parallel parsing, incremental re-linking (see Limits); OpenAPI; C#, Kotlin

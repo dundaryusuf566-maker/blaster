@@ -89,6 +89,9 @@ pub trait GraphStore {
     }
     /// Replace all edges produced by a whole-graph pass (e.g. the contract linker).
     fn replace_owned_edges(&mut self, owner: &str, edges: Vec<Edge>) -> ReplaceStats;
+    /// Change some of the edges a pass owns: insert / overwrite `put`, delete
+    /// `drop`. Costs O(change), unlike [`GraphStore::replace_owned_edges`].
+    fn patch_owned_edges(&mut self, owner: &str, put: Vec<Edge>, drop: Vec<EdgeKey>) -> ReplaceStats;
 }
 
 #[derive(Debug, Default)]
@@ -195,6 +198,16 @@ impl MemStore {
     pub fn all_edges(&self) -> Vec<Edge> {
         let mut v: Vec<Edge> = self.edges.values().cloned().collect();
         v.sort_by_key(|e| e.key());
+        v
+    }
+
+    /// Ids of the nodes a file owns, and of both ends of the edges it owns
+    /// (a file can carry a payload edge between nodes it does not own).
+    pub fn file_touched_ids(&self, file: &str) -> Vec<NodeId> {
+        let mut v: Vec<NodeId> = self.file_nodes.get(file).map(|s| s.iter().copied().collect()).unwrap_or_default();
+        if let Some(keys) = self.owned_edges.get(file) {
+            v.extend(keys.iter().flat_map(|k| [k.src, k.dst]));
+        }
         v
     }
 
@@ -471,6 +484,35 @@ impl GraphStore for MemStore {
         }
         if !keys.is_empty() {
             self.owned_edges.insert(file, keys);
+        }
+        stats
+    }
+
+    fn patch_owned_edges(&mut self, owner: &str, put: Vec<Edge>, drop: Vec<EdgeKey>) -> ReplaceStats {
+        let mut stats = ReplaceStats::default();
+        let mut keys = self.owned_edges.remove(owner).unwrap_or_default();
+        for k in drop {
+            if keys.remove(&k) {
+                self.remove_edge_everywhere(&k);
+                stats.edges_removed += 1;
+            }
+        }
+        for mut e in put {
+            e.owner = owner.to_string();
+            let k = e.key();
+            if keys.contains(&k) && self.current_edge(&k) == Some(&e) {
+                stats.edges_unchanged += 1;
+                continue;
+            }
+            if keys.contains(&k) {
+                self.remove_edge_everywhere(&k);
+            }
+            keys.insert(k);
+            stats.edges_added += 1;
+            self.place(e);
+        }
+        if !keys.is_empty() {
+            self.owned_edges.insert(owner.to_string(), keys);
         }
         stats
     }

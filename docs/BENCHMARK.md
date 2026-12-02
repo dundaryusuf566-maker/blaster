@@ -33,7 +33,36 @@ Synthetic polyglot monorepo: 60 services (Go, TypeScript, Python, Rust, Java), 1
 | MemStore (in-memory) | 0.04 ms | 0.21 ms |
 | Relate (durable .rl file) | 4.48 ms | 16.25 ms |
 
-## One million lines (Linux cloud VM, 2 vCPU), 2026-12-02
+## One million lines after the scale work (Linux cloud VM, 2 vCPU), 2026-12-02
+
+Same command and repository as the next section, after incremental contract linking, parallel parsing and bounded initial transactions. A wire contract change dropped from 82 ms to 0.92 ms (MemStore) and from 90 ms to 10.6 ms (Relate); the first in-memory index from 8.3 s to 4.9 s.
+
+#### Initial index and correctness
+
+| Store | Parse + extract | Store writes | Contract link | Nodes | Edges | Bridges | Unresolved | Recall (PRECISE) | Heuristic tier | Cross-domain leaks |
+|---|---|---|---|---|---|---|---|---|---|---|
+| MemStore (in-memory) | 4369 ms | 433 ms | 85 ms | 164100 | 186700 | 15300 | 0 | 4500/4500 (100.0%) | 300/300 | 0 |
+| Relate (durable .rl file) | 4376 ms | 53699 ms | 5191 ms | 164100 | 186700 | 15300 | 0 | 4500/4500 (100.0%) | 300/300 | 0 |
+
+#### Save → fresh answer (parse + diff + store + re-link)
+
+| Store | Edit | Count | p50 | p95 | Graph writes / save | Files re-extracted / save |
+|---|---|---|---|---|---|---|
+| MemStore (in-memory) | body edit | 80 | 0.57 ms | 0.67 ms | 1.0 | 1.0 |
+| MemStore (in-memory) | new field (declaration) | 15 | 8.03 ms | 12.63 ms | 3.0 | 39.0 |
+| MemStore (in-memory) | wire contract change | 5 | 0.92 ms | 1.01 ms | 20.0 | 1.0 |
+| Relate (durable .rl file) | body edit | 80 | 2.66 ms | 3.39 ms | 1.0 | 1.0 |
+| Relate (durable .rl file) | new field (declaration) | 15 | 13.81 ms | 15.81 ms | 3.0 | 39.0 |
+| Relate (durable .rl file) | wire contract change | 5 | 10.61 ms | 12.54 ms | 20.0 | 1.0 |
+
+#### Blast-radius query
+
+| Store | p50 | p95 |
+|---|---|---|
+| MemStore (in-memory) | 0.13 ms | 0.39 ms |
+| Relate (durable .rl file) | 11.01 ms | 17.78 ms |
+
+## One million lines (Linux cloud VM, 2 vCPU), 2026-12-02 — before the scale work
 
 `bench-e2e --domains 100 --edits 100 --stores mem,relate-file`: 500 services in 5 languages, 15,600 files, 1,012,400 lines, 1,500 ground-truth expectations. Peak memory of the whole run 1.3 GB; the durable store is 194 MB.
 

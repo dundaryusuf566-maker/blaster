@@ -483,6 +483,12 @@ impl GraphStore for RelateStore {
         self.flush().expect("relate write");
         st
     }
+
+    fn patch_owned_edges(&mut self, owner: &str, put: Vec<Edge>, drop: Vec<EdgeKey>) -> ReplaceStats {
+        let st = self.mirror.patch_owned_edges(owner, put, drop);
+        self.flush().expect("relate write");
+        st
+    }
 }
 
 // ---------------------------------------------------------------- derived :AFFECTS
