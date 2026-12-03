@@ -295,7 +295,7 @@ Download `blaster-<version>-windows-x64.zip` from the releases, unzip, and run
 
 ```
 powershell -ExecutionPolicy Bypass -File tools\build-release.ps1   # Windows: static CRT, smoke-tested zip in dist\
-tools/build-release.sh                                            # Linux / macOS: tar.gz in dist/
+bash tools/build-release.sh                                       # Linux / macOS: tar.gz in dist/
 ```
 
 See [QUICKSTART.md](QUICKSTART.md) for the first five minutes.

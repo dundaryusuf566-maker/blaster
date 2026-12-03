@@ -31,7 +31,9 @@ JSON
 
 # Smoke test the packaged binary.
 "${stage}/blaster" --version
-"${stage}/blaster" analyze "${stage}/examples/shopfront" internal/model.Order.TotalCents --min 0.8 | grep -q "28 cross-language bridges"
+# (capture first: `| grep -q` closes the pipe early, which pipefail reports as a failure)
+out=$("${stage}/blaster" analyze "${stage}/examples/shopfront" internal/model.Order.TotalCents --min 0.8)
+grep -q "28 cross-language bridges" <<<"${out}"
 echo "Smoke test passed (21 files, 5 languages, 28 bridges)."
 
 tar -C dist -czf "dist/${name}.tar.gz" "${name}"
