@@ -64,7 +64,7 @@ fn main() {
         Some("ui") => {
             let poll: u64 = flag(&args[1..], "--poll-ms").and_then(|s| s.parse().ok()).unwrap_or(200);
             let port: u16 = flag(&args[1..], "--port").and_then(|s| s.parse().ok()).unwrap_or(7878);
-            let (eng, watcher) = open_engine(&args[1..]);
+            let (eng, watcher) = open_engine_deferred(&args[1..]);
             ui::run(eng, watcher, port, poll);
         }
         Some("watch") => watch_cmd(&args[1..]),
@@ -104,6 +104,16 @@ fn positional(args: &[String]) -> Vec<String> {
 /// silently absorbed into the baseline. Re-applying an already indexed file
 /// is idempotent (0 graph writes).
 fn open_engine(args: &[String]) -> (engine::Engine, engine::Watcher) {
+    open_engine_with(args, false)
+}
+
+/// For the long-running commands: a first index into an empty durable
+/// store is written behind (answers come from memory meanwhile).
+fn open_engine_deferred(args: &[String]) -> (engine::Engine, engine::Watcher) {
+    open_engine_with(args, true)
+}
+
+fn open_engine_with(args: &[String], deferred: bool) -> (engine::Engine, engine::Watcher) {
     let pos = positional(args);
     let Some(repo) = pos.first() else {
         eprintln!("missing <REPO>");
@@ -112,7 +122,8 @@ fn open_engine(args: &[String]) -> (engine::Engine, engine::Watcher) {
     let root = std::path::Path::new(repo);
     let watcher = engine::Watcher::new(root);
     let store = flag(args, "--store");
-    let eng = engine::Engine::open(root, store.as_deref()).unwrap_or_else(|e| {
+    let open = if deferred { engine::Engine::open_deferred } else { engine::Engine::open };
+    let eng = open(root, store.as_deref()).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1)
     });
@@ -157,14 +168,14 @@ fn index_cmd(args: &[String]) {
 
 fn serve_cmd(args: &[String]) {
     let poll: u64 = flag(args, "--poll-ms").and_then(|s| s.parse().ok()).unwrap_or(200);
-    let (eng, watcher) = open_engine(args);
+    let (eng, watcher) = open_engine_deferred(args);
     serve::run(eng, watcher, poll);
 }
 
 fn watch_cmd(args: &[String]) {
     let poll: u64 = flag(args, "--poll-ms").and_then(|s| s.parse().ok()).unwrap_or(200);
     let symbol = flag(args, "--symbol");
-    let (mut eng, mut w) = open_engine(args);
+    let (mut eng, mut w) = open_engine_deferred(args);
     let i = &eng.initial;
     println!(
         "indexed {} files from {} services in {:.1} ms -> {} nodes, {} edges, {} cross-language bridges [{}]",
@@ -188,6 +199,7 @@ fn watch_cmd(args: &[String]) {
     println!("watching for changes with {} (Ctrl+C to stop)...", w.mode());
     loop {
         std::thread::sleep(std::time::Duration::from_millis(poll));
+        engine::persist_in_background(&mut eng);
         let changes = w.poll();
         if changes.is_empty() {
             continue;

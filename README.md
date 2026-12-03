@@ -171,8 +171,10 @@ every answer is still right (4,500/4,500, 0 leaks):
 
 | 1M lines | MemStore | Relate (durable `.rl`) |
 |---|---|---|
-| First index (parse + store + link) | 4.9 s | 63 s |
+| First index: answering (`serve`, `ui`, `watch`) | 4.9 s | **7.1 s**, durable store written behind it (complete at 76 s) |
+| First index: `blaster index` (waits for the durable store) | 4.9 s | 65 s |
 | Reopen an existing store | – | 19 s |
+| Peak memory | 416 MB | 1.36 GB (Relate's in-memory graph ~740 MB of it) |
 | Save → fresh answer, body edit (p50) | 0.57 ms | 2.7 ms |
 | Save → fresh answer, wire contract change (p50) | 0.92 ms | 10.6 ms |
 | Save → fresh answer, new field (p50, re-extracts the service) | 8.0 ms | 13.8 ms |
@@ -195,6 +197,15 @@ What made that possible, measured on the same repository:
   rescan.
 - **Bounded transactions** for the first write of a large store (a single one
   exceeded Relate's 256 MiB WAL budget at this size).
+- **Write-behind for the first index.** Writing 550,000 items into Relate takes
+  about a minute, and most of it is Relate committing them (measured: not the
+  fsync, not the indexes). The long-running commands therefore answer from the
+  in-memory graph as soon as the repository is parsed and linked, and fill the
+  durable store in bounded transactions between requests; edits made
+  meanwhile queue behind it in order, Cypher says when it sees part of the
+  graph, and a crash mid-fill is repaired on the next open. A test applies
+  edits while the store is behind and checks every read before, during and
+  after, and after a reopen.
 
 ## See it
 
@@ -356,8 +367,8 @@ Next.js routes behind a wrapper, Locust, a Go HTTP client, actix-web).
 Measured, not guessed:
 
 - **A new field re-extracts its whole service** (its declarations changed, so resolution may change anywhere in it): ~8 ms at 1M lines, growing with the size of that one service.
-- **The durable store's first write** is the slow step at scale (~60 s per million lines); reopening an existing store takes ~19 s, after which every save is milliseconds.
-- **Memory** is about 1.3 GB per million lines with the Relate store; beyond a few million lines, one store per service group is the way.
+- **The durable store's first write** takes about a minute per million lines (Relate's commit cost); the long-running commands answer after ~7 s and write it behind. Reopening an existing store takes ~19 s (9 s of it is Relate loading its graph, two thirds of that the symbol embeddings; halving their size cost too much lookup quality), after which every save is milliseconds.
+- **Memory** is about 1.3 GB per million lines with the Relate store, about half of it Relate's in-memory graph; without `--store` it is ~420 MB. Beyond a few million lines, one store per service group is the way.
 - **Contracts** are HTTP routes, message topics, JSON field names and gRPC / protobuf. OpenAPI, GraphQL and SQL schemas are not linked yet; topic names computed at run time (environment variables) are not resolved; calls through an interface reach its implementations (Java `implements` / `extends`, Spring beans injected by interface, Go structural interfaces), certain only when there is a single implementation; reflection, proxies generated at run time and Python / TypeScript / Rust interfaces are not followed.
 - **Languages**: Go, TypeScript / JavaScript, Python, Rust, Java, Kotlin, C#. C++, Ruby, PHP and Elixir services are invisible (their contracts show one side only).
 - The large-scale ground truth is synthetic (generated with known answers); on real repositories, confidence scores are the honest signal, not a recall number.
@@ -379,7 +390,8 @@ Measured, not guessed:
 - [x] **Scale**: incremental contract linking, parallel parsing, OS file events, bounded initial transactions; checked at one million lines
 - [x] **Precision audit** on OpenTelemetry Demo (docs/AUDIT-OTEL.md), `blaster contracts`, interface / DI dispatch, nested payloads
 - [x] **C# and Kotlin** extractors, checked on the OTel Demo cart, accounting and fraud-detection services
-- [ ] Next: OpenAPI, GraphQL; a faster first write and reopen of very large durable stores
+- [x] **Write-behind first index** for very large repositories (answers after ~7 s at one million lines)
+- [ ] Next: OpenAPI, GraphQL; a faster reopen of very large durable stores (cached declarations)
 
 ## Layout
 

@@ -67,6 +67,24 @@ Synthetic polyglot monorepo: 60 services (Go, TypeScript, Python, Rust, Java), 1
 | MemStore (in-memory) | 0.04 ms | 0.21 ms |
 | Relate (durable .rl file) | 4.48 ms | 16.25 ms |
 
+## One million lines: first index, reopen and memory (Linux cloud VM, 2 vCPU), 2026-12-03
+
+Same repository as below (500 services, 15,600 files, 164,200 nodes, 186,700 edges, 15,300 bridges), with the write-behind first index.
+
+| | Result |
+|---|---|
+| `blaster watch --store new.rl`: first answer | 7.1 s (parse + link; the durable store is written behind) |
+| Durable store complete | 76 s after start (63.5 s of background writes) |
+| `blaster index --store new.rl` (waits for the store) | parse 6.6 s, store 52.9 s, link 4.3 s |
+| Reopen (`blaster index --store existing.rl`) | parse 6.7 s, store 13.1 s (Relate open 9.6 s, hydrate 2.9 s), link 0.1 s |
+| Peak memory, Relate store | 1.36 GB (Relate alone, opening the store: ~740 MB) |
+| Peak memory, in-memory only | 416 MB |
+| Store file | 194 MB |
+
+Where the first write goes (`BLASTER_TRACE=1`): node statements 12.0 s, edge statements 5.1 s, `:AFFECTS` statements 4.5 s, commits 28.0 s. Commit time was unchanged with `RELATE_DURABILITY_MODE=everysecond` or `snapshot`, without the vector index, and without the property indexes, so it is Relate applying the writes, about 50 µs per item; hence writing it behind instead of making it faster.
+
+Where reopening goes: Relate loading the store 9.4 s, of which the symbol embeddings are about 6 s (3.2 s without them). 64-dimension embeddings opened in 7.0 s but no longer found `TotalCents` for the misspelled query "totl cents", so they stay at 128.
+
 ## One million lines after the scale work (Linux cloud VM, 2 vCPU), 2026-12-02
 
 Same command and repository as the next section, after incremental contract linking, parallel parsing and bounded initial transactions. A wire contract change dropped from 82 ms to 0.92 ms (MemStore) and from 90 ms to 10.6 ms (Relate); the first in-memory index from 8.3 s to 4.9 s.

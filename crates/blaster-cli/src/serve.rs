@@ -44,6 +44,7 @@ pub fn run(engine: Engine, mut watcher: Watcher, poll_ms: u64) {
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(poll_ms));
+            crate::engine::persist_in_background(&mut lock(&shared));
             let changes = watcher.poll();
             if changes.is_empty() {
                 continue;
@@ -365,8 +366,18 @@ fn call_tool(eng: &mut Engine, name: &str, a: &Value) -> Result<(String, Value),
                 return Err(ToolError::Failed("Cypher needs the Relate store: start the server with `--store <file>.rl`.".into()));
             };
             let r = rel.query_read_only(q, params, limit).map_err(|e| ToolError::Failed(format!("Cypher error: {e}")))?;
-            let mut text =
-                format!("{} row(s){}\n{}\n", r.rows.len(), if r.truncated { format!(" (truncated to {limit})") } else { String::new() }, r.columns.join(" | "));
+            let behind = rel.backlog();
+            let mut text = if behind > 0 {
+                format!("note: the store is still being written ({behind} items left), so Cypher sees part of the graph; the other tools are complete.\n")
+            } else {
+                String::new()
+            };
+            text += &format!(
+                "{} row(s){}\n{}\n",
+                r.rows.len(),
+                if r.truncated { format!(" (truncated to {limit})") } else { String::new() },
+                r.columns.join(" | ")
+            );
             for row in &r.rows {
                 text.push_str(&row.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" | "));
                 text.push('\n');
@@ -394,6 +405,7 @@ fn call_tool(eng: &mut Engine, name: &str, a: &Value) -> Result<(String, Value),
                 "nodes_by_kind": counts,
                 "cross_language_bridges": eng.bridge_count(),
                 "unresolved_references": eng.store.pending_count(),
+                "durable_store_backlog": eng.persist_backlog(),
                 "updates_since_start": eng.updates,
                 "initial_index": update_json(&eng.initial),
                 "last_update": last

@@ -107,8 +107,10 @@ impl Backend {
     /// Relate: Cypher `shortestPath`; MemStore: BFS.
     pub fn connection(&self, a: NodeId, b: NodeId, max_hops: usize) -> Option<Vec<String>> {
         match self {
-            Backend::Relate(r) => r.shortest_path(a, b, max_hops).ok().flatten(),
-            Backend::Mem(m) => {
+            // while a first index is still being written, the mirror is complete
+            Backend::Relate(r) if r.backlog() == 0 => r.shortest_path(a, b, max_hops).ok().flatten(),
+            _ => {
+                let m = self.graph();
                 let mut prev: HashMap<NodeId, NodeId> = HashMap::new();
                 let mut q = VecDeque::from([(a, 0usize)]);
                 let mut seen = BTreeSet::from([a]);
@@ -140,6 +142,29 @@ impl Backend {
     }
 }
 
+/// One step of a written-behind first index, with progress on stderr.
+/// Called by the long-running commands between requests / file events.
+pub fn persist_in_background(eng: &mut Engine) {
+    let before = eng.persist_backlog();
+    if before == 0 {
+        return;
+    }
+    let t = Instant::now();
+    match eng.persist_step() {
+        Ok(0) => {
+            eng.initial.persist_us += t.elapsed().as_micros();
+            eprintln!("[blaster] durable store complete ({:.1} s of background writes)", eng.initial.persist_us as f64 / 1e6);
+        }
+        Ok(left) => {
+            eng.initial.persist_us += t.elapsed().as_micros();
+            if (before / 100_000) != (left / 100_000) {
+                eprintln!("[blaster] writing the durable store in the background: {left} items left");
+            }
+        }
+        Err(e) => eprintln!("[blaster] background write failed (will retry): {e}"),
+    }
+}
+
 // ---------------------------------------------------------------- engine
 
 #[derive(Debug, Clone, Default)]
@@ -149,6 +174,8 @@ pub struct UpdateReport {
     pub parse_us: u128,
     pub store_us: u128,
     pub link_us: u128,
+    /// writing a written-behind first index into the durable store
+    pub persist_us: u128,
     pub graph_writes: usize,
     pub bridge_writes: usize,
     pub at_unix_ms: u128,
@@ -156,7 +183,7 @@ pub struct UpdateReport {
 
 impl UpdateReport {
     pub fn total_us(&self) -> u128 {
-        self.parse_us + self.store_us + self.link_us
+        self.parse_us + self.store_us + self.link_us + self.persist_us
     }
 }
 
@@ -187,6 +214,17 @@ fn now_ms() -> u128 {
 
 impl Engine {
     pub fn open(root: &Path, store_path: Option<&str>) -> Result<Engine, String> {
+        let mut e = Self::open_deferred(root, store_path)?;
+        e.persist_all()?;
+        Ok(e)
+    }
+
+    /// Like [`Engine::open`], but a first index into an empty durable store
+    /// is written behind: the engine answers from memory as soon as the
+    /// repository is parsed and linked, and [`Engine::persist_step`] fills
+    /// the store in bounded transactions (the long-running commands call it
+    /// between requests). Reopening an existing store is not deferred.
+    pub fn open_deferred(root: &Path, store_path: Option<&str>) -> Result<Engine, String> {
         let t = Instant::now();
         let ix = Indexer::scan(root).map_err(|e| format!("scan {}: {e}", root.display()))?;
         let frags = ix.extract_all();
@@ -209,6 +247,10 @@ impl Engine {
                 let stale: BTreeSet<String> = r.mirror().all_nodes().into_iter().filter_map(|n| n.file).filter(|f| !live.contains(f)).collect();
                 for f in stale {
                     writes += r.remove_file(&f).writes();
+                }
+                // An empty store gets everything: write it behind (see open_deferred).
+                if r.mirror().node_count() == 0 {
+                    r.defer_writes(true);
                 }
                 writes += r.replace_files(frags).map_err(|e| e.to_string())?.writes();
                 Backend::Relate(Box::new(r))
@@ -235,17 +277,48 @@ impl Engine {
         };
         let t = Instant::now();
         let link = engine.store.relink_all(&mut engine.linker);
+        if let Backend::Relate(r) = &mut engine.store {
+            r.defer_writes(false);
+        }
         engine.initial = UpdateReport {
             fragments: files.len(),
             files,
             parse_us,
             store_us,
             link_us: t.elapsed().as_micros(),
+            persist_us: 0,
             graph_writes: writes,
             bridge_writes: link.writes(),
             at_unix_ms: now_ms(),
         };
         Ok(engine)
+    }
+
+    /// Items of a written-behind first index not yet in the durable store.
+    pub fn persist_backlog(&self) -> usize {
+        match &self.store {
+            Backend::Relate(r) => r.backlog(),
+            Backend::Mem(_) => 0,
+        }
+    }
+
+    /// Write the next piece of the backlog (one bounded transaction);
+    /// returns what is left.
+    pub fn persist_step(&mut self) -> Result<usize, String> {
+        match &mut self.store {
+            Backend::Relate(r) => r.write_step().map_err(|e| e.to_string()),
+            Backend::Mem(_) => Ok(0),
+        }
+    }
+
+    /// Write the whole backlog.
+    pub fn persist_all(&mut self) -> Result<(), String> {
+        let t = Instant::now();
+        while self.persist_step()? > 0 {}
+        if let Backend::Relate(_) = self.store {
+            self.initial.persist_us += t.elapsed().as_micros();
+        }
+        Ok(())
     }
 
     /// Apply file changes (`Some(src)` = saved, `None` = deleted).
@@ -296,6 +369,7 @@ impl Engine {
             parse_us,
             store_us,
             link_us: t.elapsed().as_micros(),
+            persist_us: 0,
             graph_writes: writes,
             bridge_writes: link.writes(),
             at_unix_ms: now_ms(),

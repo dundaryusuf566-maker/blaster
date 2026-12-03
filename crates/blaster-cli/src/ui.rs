@@ -42,6 +42,7 @@ pub fn run(engine: Engine, mut watcher: Watcher, port: u16, poll_ms: u64) {
         let subs = Arc::clone(&subs);
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(poll_ms));
+            crate::engine::persist_in_background(&mut lock(&shared));
             let changes = watcher.poll();
             if changes.is_empty() {
                 continue;

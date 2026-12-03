@@ -319,3 +319,47 @@ fn large_initial_load_is_committed_in_chunks_and_equals_memstore() {
     let last = NodeId::code(NodeKind::Function, Lang::Go, "svc", &format!("pkg{}.F9", files - 1));
     assert_eq!(rel.outgoing(last), mem.outgoing(last));
 }
+
+#[test]
+fn write_behind_answers_from_memory_and_persists_everything_in_order() {
+    let path = std::env::temp_dir().join(format!("blaster-wb-{}.rl", std::process::id()));
+    let uri = path.to_string_lossy().to_string();
+    let _ = std::fs::remove_file(&path);
+    let files = 2000;
+    let frags: Vec<FileFragment> = (0..files).map(|fi| synthetic_fragment(fi, files, 10, 0)).collect();
+    let mut mem = MemStore::new();
+    for f in frags.iter().cloned() {
+        mem.replace_file(f);
+    }
+    {
+        let mut rel = RelateStore::open(&uri).unwrap();
+        rel.defer_writes(true);
+        rel.replace_files(frags).unwrap();
+        rel.defer_writes(false);
+        let queued = rel.backlog();
+        assert!(queued > 20_000, "first index is queued: {queued}");
+        // Reads are complete while the durable store is behind.
+        assert_same(&mem, &rel, "behind");
+        // Edits made meanwhile queue behind the backlog and keep their order.
+        for i in 0..5 {
+            let f = synthetic_fragment(i * 7, files, 10, 1);
+            mem.replace_file(f.clone());
+            rel.replace_file(f);
+        }
+        assert!(rel.backlog() > queued);
+        assert_same(&mem, &rel, "edits while behind");
+        // Persist half, then the rest.
+        let mut steps = 0;
+        while rel.write_step().unwrap() > queued / 2 {
+            steps += 1;
+        }
+        assert!(steps >= 1);
+        rel.write_all().unwrap();
+        assert_eq!(rel.backlog(), 0);
+        assert_same(&mem, &rel, "persisted (reads now go to Cypher)");
+    }
+    let rel = RelateStore::open(&uri).unwrap();
+    assert_same(&mem, &rel, "after reopen");
+    drop(rel);
+    let _ = std::fs::remove_file(&path);
+}

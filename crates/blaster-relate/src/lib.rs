@@ -36,7 +36,7 @@ use blaster_core::store::{coalesce, rank_search, Delta, FileFragment, GraphStore
 use codec::*;
 use relate::{Database, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Rows per `UNWIND` batch.
 const BATCH: usize = 2_000;
@@ -128,13 +128,23 @@ pub struct RelateStore {
     read_conn: RefCell<relate::Connection>,
     mirror: MemStore,
     last_write: Cell<WriteTiming>,
+    /// Write-behind: while on, changes go to the mirror and queue here
+    /// instead of being written (see [`RelateStore::defer_writes`]).
+    defer: bool,
+    /// Pieces of queued deltas, applied in order by [`RelateStore::write_step`].
+    backlog: VecDeque<Delta>,
 }
 
 impl RelateStore {
     /// Open (or create) a store. `":memory:"`, a directory, or a `*.rl` single file.
     /// An existing store is hydrated into the write mirror.
     pub fn open(uri: &str) -> Result<Self> {
+        let trace = std::env::var_os("BLASTER_TRACE").is_some();
+        let t = std::time::Instant::now();
         let db = Database::open(uri).map_err(err("open"))?;
+        if trace {
+            eprintln!("[relate] Database::open {:?}", t.elapsed());
+        }
         let conn = db.connect().map_err(err("connect"))?;
         let mut read_conn = db.connect().map_err(err("connect"))?;
         read_conn.set_access_mode(relate::AccessMode::Read);
@@ -144,10 +154,20 @@ impl RelateStore {
             read_conn: RefCell::new(read_conn),
             mirror: MemStore::new(),
             last_write: Cell::new(WriteTiming::default()),
+            defer: false,
+            backlog: VecDeque::new(),
         };
+        let t = std::time::Instant::now();
         s.ensure_schema()?;
+        if trace {
+            eprintln!("[relate] schema {:?}", t.elapsed());
+        }
         s.hydrate()?;
+        let t = std::time::Instant::now();
         s.backfill_affects()?;
+        if trace {
+            eprintln!("[relate] affects check {:?}", t.elapsed());
+        }
         s.mirror.enable_journal();
         Ok(s)
     }
@@ -305,7 +325,49 @@ impl RelateStore {
 
     fn flush(&mut self) -> Result<()> {
         let d = coalesce(self.mirror.take_journal());
+        if self.defer || !self.backlog.is_empty() {
+            // keep order: nothing may overtake what is already queued
+            self.backlog.extend(split_delta(d, Self::CHUNK_ITEMS));
+            return Ok(());
+        }
         self.apply(&d)
+    }
+
+    /// Write-behind. With `true`, changes are applied to the in-memory mirror
+    /// (which then answers every read) and queued; [`Self::write_step`]
+    /// persists the queue in bounded transactions. This is how a large
+    /// repository is indexed into an empty store: answers are available as
+    /// soon as it is parsed, and the durable store fills behind them.
+    /// Turning it off keeps the queue; later writes queue behind it.
+    pub fn defer_writes(&mut self, on: bool) {
+        self.defer = on;
+    }
+
+    /// Items queued but not yet in the durable store.
+    pub fn backlog(&self) -> usize {
+        self.backlog.iter().map(Delta::len).sum()
+    }
+
+    /// Persist the next queued piece (one transaction). Returns what is left.
+    pub fn write_step(&mut self) -> Result<usize> {
+        if let Some(d) = self.backlog.pop_front() {
+            if let Err(e) = self.apply(&d) {
+                self.backlog.push_front(d);
+                return Err(e);
+            }
+        }
+        Ok(self.backlog())
+    }
+
+    /// Persist everything queued.
+    pub fn write_all(&mut self) -> Result<()> {
+        while self.write_step()? > 0 {}
+        Ok(())
+    }
+
+    /// While the durable store is behind the mirror, reads use the mirror.
+    fn behind(&self) -> bool {
+        !self.backlog.is_empty()
     }
 
     fn apply(&self, d: &Delta) -> Result<()> {
@@ -413,6 +475,9 @@ impl RelateStore {
 
 impl GraphStore for RelateStore {
     fn node(&self, id: NodeId) -> Option<Node> {
+        if self.behind() {
+            return self.mirror.node(id);
+        }
         self.query_nodes(&format!("MATCH (n:Symbol {{id: $id}}) RETURN {NODE_COLS}"), BTreeMap::from([("id".into(), s(&hex(id)))]))
             .expect("node query")
             .into_iter()
@@ -420,14 +485,23 @@ impl GraphStore for RelateStore {
     }
 
     fn incoming(&self, id: NodeId) -> Vec<Edge> {
+        if self.behind() {
+            return self.mirror.incoming(id);
+        }
         self.query_edges("MATCH (a:Symbol)-[e]->(b:Symbol {id: $id})", BTreeMap::from([("id".into(), s(&hex(id)))])).expect("incoming query")
     }
 
     fn outgoing(&self, id: NodeId) -> Vec<Edge> {
+        if self.behind() {
+            return self.mirror.outgoing(id);
+        }
         self.query_edges("MATCH (a:Symbol {id: $id})-[e]->(b:Symbol)", BTreeMap::from([("id".into(), s(&hex(id)))])).expect("outgoing query")
     }
 
     fn nodes_of_kind(&self, kind: NodeKind) -> Vec<Node> {
+        if self.behind() {
+            return self.mirror.nodes_of_kind(kind);
+        }
         let mut v = self
             .query_nodes(&format!("MATCH (n:Symbol {{kind: $k}}) RETURN {NODE_COLS}"), BTreeMap::from([("k".into(), s(kind.label()))]))
             .expect("nodes_of_kind query");
@@ -436,6 +510,9 @@ impl GraphStore for RelateStore {
     }
 
     fn find_by_name(&self, name: &str) -> Vec<Node> {
+        if self.behind() {
+            return self.mirror.find_by_name(name);
+        }
         let mut v = self
             .query_nodes(&format!("MATCH (n:Symbol) WHERE n.name = $q OR n.qname = $q RETURN {NODE_COLS}"), BTreeMap::from([("q".into(), s(name))]))
             .expect("find_by_name query");
@@ -444,10 +521,16 @@ impl GraphStore for RelateStore {
     }
 
     fn node_count(&self) -> usize {
+        if self.behind() {
+            return self.mirror.node_count();
+        }
         self.count("MATCH (n:Symbol) RETURN count(n)")
     }
 
     fn edge_count(&self) -> usize {
+        if self.behind() {
+            return self.mirror.edge_count();
+        }
         self.count(&format!("MATCH (:Symbol)-[e:{}]->(:Symbol) RETURN count(e)", code_rel_types()))
     }
 
@@ -457,6 +540,9 @@ impl GraphStore for RelateStore {
 
     /// Vector-index search (Relate `SEARCH … VECTOR INDEX`) plus exact-name hits.
     fn search(&self, query: &str, k: usize) -> Vec<(Node, f64)> {
+        if self.behind() {
+            return self.mirror.search(query, k);
+        }
         let q = format!(
             "MATCH (n:Symbol) SEARCH n IN (VECTOR INDEX symbol_emb FOR vector($q, {}, FLOAT32) LIMIT {}) SCORE AS score \
              RETURN {NODE_COLS}, score",
@@ -521,6 +607,23 @@ ORDER BY conf DESC, hops ASC \
 WITH hit, collect([conf, hops])[0] AS best \
 RETURN hit.service AS service, hit.qname AS qname, best[0] AS confidence, best[1] AS hops \
 ORDER BY confidence DESC, hops ASC, qname";
+
+/// Split a delta into pieces of at most `max` items that are safe to apply
+/// one after another: removals first, then nodes, then edges (whose
+/// endpoints then exist).
+fn split_delta(d: Delta, max: usize) -> Vec<Delta> {
+    let mut out = Vec::new();
+    if !d.drop_edges.is_empty() || !d.drop_nodes.is_empty() {
+        out.push(Delta { drop_edges: d.drop_edges, drop_nodes: d.drop_nodes, ..Default::default() });
+    }
+    for c in d.put_nodes.chunks(max.max(1)) {
+        out.push(Delta { put_nodes: c.to_vec(), ..Default::default() });
+    }
+    for c in d.put_edges.chunks(max.max(1)) {
+        out.push(Delta { put_edges: c.to_vec(), ..Default::default() });
+    }
+    out
+}
 
 const PUT_AFFECTS: &str = "UNWIND $rows AS r MATCH (a:Symbol {id: r.from}), (b:Symbol {id: r.to}) \
      MERGE (a)-[x:AFFECTS {via: r.via}]->(b) SET x.weight = r.weight, x.confidence = r.confidence";
