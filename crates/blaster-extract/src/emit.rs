@@ -51,6 +51,13 @@ impl Emit {
         self.push(Node::contract(kind, key))
     }
 
+    /// Set a property on a node this file already defined.
+    pub fn mark(&mut self, id: NodeId, key: &str, value: &str) {
+        if let Some(n) = self.nodes.iter_mut().rev().find(|n| n.id == id) {
+            n.props.insert(key.to_string(), value.to_string());
+        }
+    }
+
     fn push(&mut self, n: Node) -> NodeId {
         let id = n.id;
         if self.seen.insert(id) {
@@ -75,6 +82,21 @@ impl Emit {
             _ => {
                 self.edges.insert(e.key(), e);
             }
+        }
+    }
+
+    /// Interface / virtual dispatch: a call to `Super.m` can run `Sub.m`, so
+    /// `Super.m -> Sub.m`. Certain when `Sub.m` is the only implementation of
+    /// an interface or abstract method; a guess otherwise.
+    pub fn dispatch(&mut self, sub: NodeId, targets: &[crate::symbols::Dispatch]) {
+        for d in targets {
+            let from = self.id(NodeKind::Method, &d.from);
+            let (c, why) = match (d.abstract_owner, d.implementations) {
+                (true, 1) => (Confidence::Exact, format!("only implementation of {}", d.from)),
+                (true, n) => (Confidence::Heuristic, format!("one of {n} implementations of {}", d.from)),
+                (false, _) => (Confidence::Heuristic, format!("overrides {}", d.from)),
+            };
+            self.edge_c(from, sub, EdgeKind::Calls, c, Some(why));
         }
     }
 

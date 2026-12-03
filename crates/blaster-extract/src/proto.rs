@@ -51,6 +51,11 @@ pub fn grpc_by_service(service_simple: &str, method: &str) -> String {
     format!("@grpc.s.{}.{}", fold_name(service_simple), fold_name(method))
 }
 
+/// Key present when a proto declares a service of this simple name.
+pub fn grpc_service_key(service_simple: &str) -> String {
+    format!("@grpc.svc.{service_simple}")
+}
+
 /// Lookup key: request message of `pkg.Service/Method`.
 pub fn grpc_request(full: &str) -> String {
     format!("@grpc.req.{full}")
@@ -429,6 +434,13 @@ fn simple_generated_name(qn: &str, package: &str) -> String {
     rel.replace('.', "_")
 }
 
+/// gRPC's own protocols (`grpc.health.v1`, `grpc.reflection.v1`, ...) are
+/// implemented by every server and called by every load balancer: linking
+/// them would connect every service to every other one.
+pub fn infrastructure(package: &str) -> bool {
+    package == "grpc" || package.starts_with("grpc.")
+}
+
 // ---------------------------------------------------------------- passes
 
 pub fn declare(src: &str) -> Decls {
@@ -447,12 +459,12 @@ pub fn declare(src: &str) -> Decls {
             out.push((proto_message(&simple_generated_name(&m.qn, &f.package)), c));
         }
     }
-    for r in &f.rpcs {
+    for r in f.rpcs.iter().filter(|_| !infrastructure(&f.package)) {
         let full = format!("{}/{}", r.service, r.method);
         let svc_simple = r.service.rsplit('.').next().unwrap_or(&r.service);
         let req = resolve(&known, &f.package, &r.req).unwrap_or_else(|| r.req.trim_start_matches('.').to_string());
         let req_simple = req.rsplit('.').next().unwrap_or(&req).to_string();
-        for key in [grpc_by_method(&r.method, &req_simple), grpc_by_service(svc_simple, &r.method)] {
+        for key in [grpc_by_method(&r.method, &req_simple), grpc_by_service(svc_simple, &r.method), grpc_service_key(svc_simple)] {
             let mut c = Sym::new(SymKind::Const);
             c.value = Some(full.clone());
             out.push((key, c));
@@ -484,7 +496,7 @@ pub fn extract(file: &str, src: &str) -> FileFragment {
             }
         }
     }
-    for r in &f.rpcs {
+    for r in f.rpcs.iter().filter(|_| !infrastructure(&f.package)) {
         let full = format!("{}/{}", r.service, r.method);
         let ep = em.contract(NodeKind::Endpoint, &grpc_key(&full));
         for (ty, role) in [(&r.req, "request"), (&r.resp, "response")] {

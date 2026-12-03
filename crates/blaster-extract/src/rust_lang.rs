@@ -19,7 +19,9 @@ use std::collections::{BTreeSet, HashMap};
 use tree_sitter::Node;
 
 const DESERIALIZE_FNS: &[&str] = &["from_slice", "from_str", "from_reader", "from_value", "from_bytes", "deserialize"];
-const WRAPPER_TYPES: &[&str] = &["Box", "Rc", "Arc", "Option", "RefCell", "Cell", "Mutex", "RwLock"];
+/// Types whose single type argument is what a value really carries (wrappers
+/// and element collections).
+const WRAPPER_TYPES: &[&str] = &["Box", "Rc", "Arc", "Option", "RefCell", "Cell", "Mutex", "RwLock", "Vec", "VecDeque", "HashSet", "BTreeSet", "Cow"];
 
 fn module_of(svc: &Service, file: &str) -> String {
     let rel = svc.rel(file);
@@ -36,13 +38,15 @@ fn module_of(svc: &Service, file: &str) -> String {
 struct Ctx<'a> {
     module: String,
     uses: HashMap<String, String>,
+    /// `use path::*;` modules, searched for names not found otherwise
+    globs: Vec<String>,
     src: &'a str,
     syms: Option<&'a SymbolTable>,
 }
 
 impl<'a> Ctx<'a> {
     fn new(svc: &Service, file: &str, root: Node, src: &'a str, syms: Option<&'a SymbolTable>) -> Ctx<'a> {
-        let mut ctx = Ctx { module: module_of(svc, file), uses: HashMap::new(), src, syms };
+        let mut ctx = Ctx { module: module_of(svc, file), uses: HashMap::new(), globs: Vec::new(), src, syms };
         for u in named_children(root).into_iter().filter(|n| n.kind() == "use_declaration") {
             if let Some(arg) = field(u, "argument") {
                 ctx.collect_use(arg, &[]);
@@ -91,6 +95,15 @@ impl<'a> Ctx<'a> {
                     self.collect_use(item, prefix);
                 }
             }
+            "use_wildcard" => {
+                let mut full: Vec<String> = prefix.to_vec();
+                if let Some(path) = named_children(n).into_iter().next() {
+                    full.extend(segs(path));
+                }
+                if let Some(p) = self.resolve_path(&full) {
+                    self.globs.push(p);
+                }
+            }
             _ => {}
         }
     }
@@ -104,7 +117,16 @@ impl<'a> Ctx<'a> {
             "super" => self.module.rsplit_once("::").map(|(p, _)| p.to_string()).unwrap_or_else(|| "crate".into()),
             other => match self.uses.get(other) {
                 Some(p) => p.clone(),
-                None => format!("{}::{other}", self.module),
+                None => {
+                    let local = format!("{}::{other}", self.module);
+                    let known = |q: &str| self.syms.is_some_and(|s| s.kind(q).is_some());
+                    if rest.is_empty() && !known(&local) {
+                        if let Some(g) = self.globs.iter().map(|g| format!("{g}::{other}")).find(|q| known(q)) {
+                            return Some(g);
+                        }
+                    }
+                    local
+                }
             },
         };
         Some(std::iter::once(base).chain(rest.iter().cloned()).collect::<Vec<_>>().join("::"))
@@ -148,6 +170,15 @@ impl<'a> Ctx<'a> {
             _ => None,
         }
     }
+}
+
+/// `#[serde(skip)]` or skipped in both directions: never on the wire.
+fn serde_skips(attr: &str) -> bool {
+    if !attr.contains("serde") {
+        return false;
+    }
+    let words: Vec<&str> = attr.split(|c: char| !(c.is_alphanumeric() || c == '_')).collect();
+    words.contains(&"skip") || (words.contains(&"skip_serializing") && words.contains(&"skip_deserializing"))
 }
 
 fn serde_attr(attrs: &[Node], src: &str, key: &str) -> Option<String> {
@@ -277,6 +308,71 @@ struct FnInfo {
     handlers: BTreeSet<String>,
     subscribes: Vec<String>,
     publishes: Vec<String>,
+    /// HTTP requests made: (method, path)
+    requests: Vec<(String, String)>,
+}
+
+/// Receivers whose `.get/.post(url)` send HTTP requests (reqwest, awc, surf, …).
+const HTTP_CLIENTS: &[&str] = &["client", "http", "http_client", "reqwest", "awc", "surf", "ureq", "agent"];
+const HTTP_VERBS: &[&str] = &["get", "post", "put", "patch", "delete", "head"];
+
+/// URL path of an expression: a literal, a constant, a local bound to one, or
+/// `format!("{}{}", base, "/p")`. A leading unknown part (the base address)
+/// is dropped, later unknown parts become `{p}`, scheme and host are removed.
+fn url_of(ctx: &Ctx, urls: &HashMap<String, String>, n: Node) -> Option<String> {
+    let n = if n.kind() == "reference_expression" { field(n, "value")? } else { n };
+    let raw: Vec<Option<String>> = match n.kind() {
+        "identifier" if urls.contains_key(ctx.t(n)) => return urls.get(ctx.t(n)).cloned(),
+        "macro_invocation" if field(n, "macro").is_some_and(|m| ctx.t(m) == "format") => {
+            // Macro arguments are raw tokens: split them at top-level commas.
+            let tt = named_children(n).into_iter().find(|c| c.kind() == "token_tree")?;
+            let mut groups: Vec<Vec<Node>> = vec![vec![]];
+            for c in children(tt) {
+                match c.kind() {
+                    "(" | ")" | "[" | "]" | "{" | "}" => {}
+                    "," => groups.push(vec![]),
+                    _ => groups.last_mut().expect("non-empty").push(c),
+                }
+            }
+            let tmpl = match groups.first().map(Vec::as_slice) {
+                Some([lit]) if lit.kind() == "string_literal" => unquote(ctx.t(*lit)).to_string(),
+                _ => return None,
+            };
+            let mut args = groups[1..].iter().map(|g| match g.as_slice() {
+                [one] => ctx.string_value(*one),
+                _ => None,
+            });
+            let mut out = Vec::new();
+            let mut rest = tmpl.as_str();
+            while let Some(i) = rest.find('{') {
+                out.push(Some(rest[..i].to_string()));
+                let j = rest[i..].find('}')? + i;
+                let inline = &rest[i + 1..j];
+                out.push(if inline.is_empty() { args.next().flatten() } else { None });
+                rest = &rest[j + 1..];
+            }
+            out.push(Some(rest.to_string()));
+            out
+        }
+        _ => vec![ctx.string_value(n)],
+    };
+    let mut url = String::new();
+    let mut seen_text = false;
+    for p in raw {
+        match p {
+            Some(t) => {
+                url.push_str(&t);
+                seen_text |= !t.is_empty();
+            }
+            None if !seen_text => {}
+            None => url.push_str("{p}"),
+        }
+    }
+    if let Some(i) = url.find("://") {
+        let after = &url[i + 3..];
+        url = after.find('/').map(|j| after[j..].to_string()).unwrap_or_else(|| "/".into());
+    }
+    url.starts_with('/').then_some(url)
 }
 
 pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &str) -> FileFragment {
@@ -298,7 +394,10 @@ pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &
                 for fd in named_children(body).into_iter().filter(|f| f.kind() == "field_declaration") {
                     let Some(fname) = field(fd, "name") else { continue };
                     let f = ctx.t(fname);
-                    let wire = serde_attr(&preceding_attrs(fd), src, "rename").or_else(|| case.as_deref().map(|c| rename_all(c, f)));
+                    let attrs = preceding_attrs(fd);
+                    let skipped = attrs.iter().any(|a| serde_skips(text(*a, src)));
+                    let wire =
+                        if skipped { Some(String::new()) } else { serde_attr(&attrs, src, "rename").or_else(|| case.as_deref().map(|c| rename_all(c, f))) };
                     let fid = em.field(tid, &format!("{q}::{f}"), line(fd), wire.as_deref(), ctx.t(fd));
                     if let Some(t) = field(fd, "type").and_then(|t| ctx.known_type(t)) {
                         let tt = em.id(NodeKind::Type, &t);
@@ -364,6 +463,10 @@ pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &
             let t = em.contract(NodeKind::Topic, &topic_key(topic));
             em.edge(fid, t, EdgeKind::Publishes);
         }
+        for (verb, path) in &info.requests {
+            let ep = em.contract(NodeKind::Endpoint, &endpoint_key(verb, path));
+            em.edge(fid, ep, EdgeKind::Requests);
+        }
     }
     em.done()
 }
@@ -395,6 +498,7 @@ fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, self_ty
         nodes.push(n);
         true
     });
+    let mut urls: HashMap<String, String> = HashMap::new();
     let is_type = |q: &str| ctx.kind(q) == Some(SymKind::Type);
     let is_fn = |q: &str| matches!(ctx.kind(q), Some(SymKind::Function | SymKind::Method));
     let node_kind = |q: &str| if ctx.kind(q) == Some(SymKind::Method) { NodeKind::Method } else { NodeKind::Function };
@@ -415,6 +519,9 @@ fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, self_ty
                 let name = ctx.t(pat).trim_start_matches("mut ").trim().to_string();
                 let declared = field(n, "type").and_then(|t| ctx.known_type(t));
                 let value = field(n, "value");
+                if let Some(u) = value.and_then(|v| url_of(ctx, &urls, v)) {
+                    urls.insert(name.clone(), u);
+                }
                 // Deserialisation site?
                 if let Some(v) = value {
                     for call in descendants_of_kind(v, "call_expression") {
@@ -478,6 +585,18 @@ fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, self_ty
                                 let id = em.id(NodeKind::Method, &mq);
                                 em.edge(fid, id, EdgeKind::Calls);
                                 info.calls.insert(mq);
+                            }
+                        }
+                        // HTTP client: client.post(url), reqwest::Client::new().get(url)
+                        let receiver = match val.kind() {
+                            "call_expression" => field(val, "function").map(|f| ctx.t(f)).unwrap_or(""),
+                            _ => ctx.t(val),
+                        };
+                        let receiver = receiver.trim_end_matches("::new").trim_end_matches("::builder");
+                        let last = receiver.rsplit(['.', ':']).next().unwrap_or("").to_ascii_lowercase();
+                        if HTTP_VERBS.contains(&m) && (HTTP_CLIENTS.contains(&last.as_str()) || receiver.contains("reqwest") || receiver.contains("awc")) {
+                            if let Some(url) = args.first().and_then(|a| url_of(ctx, &urls, *a)) {
+                                info.requests.push((m.to_ascii_uppercase(), url));
                             }
                         }
                         if is_subscribe(m) && !args.is_empty() {

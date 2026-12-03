@@ -193,12 +193,18 @@ impl RelateStore {
 
     /// Rebuild the write mirror from what is persisted.
     fn hydrate(&mut self) -> Result<()> {
+        let trace = std::env::var_os("BLASTER_TRACE").is_some();
+        let t = std::time::Instant::now();
         let nodes: Vec<Node> =
             self.run(&format!("MATCH (n:Symbol) RETURN {NODE_COLS}"), BTreeMap::new())?.iter().map(|r| row_to_node(r)).collect::<Result<_>>()?;
         if nodes.is_empty() {
             return Ok(());
         }
         let edges = self.query_edges("MATCH (a:Symbol)-[e]->(b:Symbol)", BTreeMap::new())?;
+        if trace {
+            eprintln!("[relate] hydrate: read {} nodes, {} edges in {:?}", nodes.len(), edges.len(), t.elapsed());
+        }
+        let t = std::time::Instant::now();
 
         let mut contracts = Vec::new();
         let mut by_file: BTreeMap<String, FileFragment> = BTreeMap::new();
@@ -223,6 +229,9 @@ impl RelateStore {
         }
         for (o, es) in passes {
             self.mirror.replace_owned_edges(&o, es);
+        }
+        if trace {
+            eprintln!("[relate] hydrate: mirror built in {:?}", t.elapsed());
         }
         Ok(())
     }

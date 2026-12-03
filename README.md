@@ -13,8 +13,10 @@ through their **wire contracts** (HTTP routes, topics, JSON/serde/proto field
 names), keeps the graph up to date **incrementally on every file save**, and
 serves **blast-radius queries** to AI agents over MCP. Languages: Go,
 TypeScript / JavaScript, Python, Rust, Java (Spring, Jackson, Kafka/Rabbit/JMS,
-Feign, JAX-RS); contracts: HTTP routes (Next.js, FastAPI, Flask, actix, Spring,
-Go routers), message topics, JSON field names and gRPC / protobuf. Storage: [Relate by Neo4j](https://relatedb.ai) — the embedded,
+Feign, JAX-RS), Kotlin (Spring, Ktor, kotlinx / Jackson) and C# (ASP.NET Core,
+System.Text.Json, Confluent.Kafka); contracts: HTTP routes (Next.js, FastAPI,
+Flask, actix, Spring, ASP.NET, Ktor, Go routers), message topics, JSON field
+names and gRPC / protobuf. Storage: [Relate by Neo4j](https://relatedb.ai) — the embedded,
 in-process graph DB — so the same graph opens in Neo4j Browser, answers Cypher
 and pushes to Neo4j Aura.
 
@@ -97,6 +99,17 @@ breaking a contract removes the bridge, a one-line edit = **1 graph write**.
 > hand-written oracle had missed: it POSTs `total_cents`, and a changed Go tag
 > leaves `TotalCents = 0` → HTTP 422. Verified by reading the code; oracle fixed.
 
+### Through interfaces and dependency injection
+
+Enterprise code calls interfaces, not classes: a Spring controller holds an
+`OrderService`, a Go handler holds a `store.Store`. Blaster links every
+interface or abstract method to the methods that implement it (Java
+`implements` / `extends`, Go's structural interfaces, including calls through
+struct fields), so a change to `OrderServiceImpl.place` reaches the
+controller. With one implementation the link is certain; with several it is
+marked heuristic (0.6), because which one runs is decided at run time.
+`crates/blaster-extract/tests/dispatch.rs` covers both cases.
+
 ### Real parsing: tree-sitter pipeline reproduces the oracle exactly
 
 `crates/blaster-extract/tests/conformance.rs` parses `examples/shopfront`
@@ -111,7 +124,7 @@ and minified files and 150 random mutations per file without a crash.
 ```
 $ blaster analyze examples/shopfront internal/model.Order.TotalCents --min 0.8
 parsed 21 files in 5 services (rust, java, python, go, typescript)
-graph: 70 nodes, 144 edges, 28 cross-language bridges, 0 unresolved
+graph: 71 nodes, 144 edges, 28 cross-language bridges, 0 unresolved
 ```
 
 ### Relate is verified, not assumed
@@ -286,6 +299,7 @@ cargo run --release -p blaster-cli -- analyze examples/shopfront internal/model.
 cargo run --release -p blaster-cli -- analyze examples/shopfront com.shopfront.billing.OrderPlaced.totalCents
 cargo run --release -p blaster-cli -- diff origin/main                       # PR impact report
 cargo run --release -p blaster-cli -- index examples/shopfront --store shop.rl
+cargo run --release -p blaster-cli -- contracts examples/shopfront            # every cross-service link, with evidence
 cargo run --release -p blaster-cli -- analyze examples/shopfront crate::reserve::decide --store shop.rl
 cargo run --release -p blaster-cli -- demo                                  # S1 on the golden graph
 cargo run --release -p blaster-cli -- demo internal/http.GetOrder           # S3
@@ -300,12 +314,22 @@ repository checks the extractors. [open-telemetry/opentelemetry-demo](https://gi
 is a maintained polyglot microservice system whose services talk mostly gRPC
 (`pb/demo.proto`), plus HTTP and Kafka. Shallow clone, 2026-12-02:
 
-| | Blaster before | Blaster now |
-|---|---|---|
-| Services found (19 with code; 13 in supported languages) | 17 | 17 + `proto` |
-| Files indexed / skipped | 200 / 0 | 213 / 0 (adds `.proto`, `.js`) |
-| Cross-language bridges | **0** | **901** |
-| Contracts with a server and a client found | 0 | 16 |
+| | First version | After gRPC support | After the precision audit |
+|---|---|---|---|
+| Files indexed / skipped | 200 / 0 | 213 / 0 | 216 / 0 (Python inside a Node project no longer dropped) |
+| Cross-service links (serve / call / publish / consume / payload) | 0 | 323 | 378 |
+| Field bridges | 0 | 901 | 781 |
+| Wrong claims found by the audit | – | 136 | **0** |
+| Contracts with both sides found | 0 | 16 | 24 |
+
+**Precision and recall were measured, not assumed**: every claim was checked
+(protobuf ones by an independent script that applies protoc's naming rules,
+the rest by reading the code), and the expected interactions were listed by
+hand. All 16 gRPC call sites, 10 / 10 gRPC servers, 13 / 15 HTTP routes, the
+Kafka topic (Go → C# and Kotlin) and 770 / 770 proto field bridges are found; the details, the 136 false claims the
+audit removed (mostly Go protobuf bookkeeping fields) and how to reproduce it
+are in [docs/AUDIT-OTEL.md](docs/AUDIT-OTEL.md). `blaster contracts <REPO>`
+prints the same review for any repository.
 
 Contracts now linked across services include gRPC `PlaceOrder` (TypeScript
 frontend → Go checkout), `Charge` (Go → JavaScript payment), `GetAds` and
@@ -316,10 +340,10 @@ Next.js API routes that the Python Locust load generator calls. Changing
 fields, `checkout.prepOrderItems` → `PlaceOrder`, the `PlaceOrder` rpc and
 the frontend gateway that calls it — every hop printed with its evidence.
 
-What it does not see there, honestly: the services written in C#, C++, Ruby,
-Elixir, Kotlin and PHP (cart, accounting, currency, email, flag UI, fraud
-detection, quote), so their rpcs show only one side; and the Kafka topic,
-whose name comes from an environment variable.
+What it does not see there, honestly: the services written in C++, Ruby,
+Elixir and PHP (currency, email, flag UI, quote), so their contracts show
+only one side; two routes generated by frameworks (FastMCP, Gradio); and two
+calls whose URL comes entirely from configuration or a client library.
 
 Covered by `crates/blaster-extract/tests/grpc_http_features.rs`: a
 from-scratch repository with the same patterns (proto outside every service,
@@ -334,8 +358,8 @@ Measured, not guessed:
 - **A new field re-extracts its whole service** (its declarations changed, so resolution may change anywhere in it): ~8 ms at 1M lines, growing with the size of that one service.
 - **The durable store's first write** is the slow step at scale (~60 s per million lines); reopening an existing store takes ~19 s, after which every save is milliseconds.
 - **Memory** is about 1.3 GB per million lines with the Relate store; beyond a few million lines, one store per service group is the way.
-- **Contracts** are HTTP routes, message topics, JSON field names and gRPC / protobuf. OpenAPI, GraphQL and SQL schemas are not linked yet; topic names computed at run time (environment variables) are not resolved; calls through interfaces / dependency injection resolve only to concrete types.
-- **Languages**: Go, TypeScript / JavaScript, Python, Rust, Java. C#, Kotlin, C++, Ruby and PHP services are invisible (their contracts show one side only).
+- **Contracts** are HTTP routes, message topics, JSON field names and gRPC / protobuf. OpenAPI, GraphQL and SQL schemas are not linked yet; topic names computed at run time (environment variables) are not resolved; calls through an interface reach its implementations (Java `implements` / `extends`, Spring beans injected by interface, Go structural interfaces), certain only when there is a single implementation; reflection, proxies generated at run time and Python / TypeScript / Rust interfaces are not followed.
+- **Languages**: Go, TypeScript / JavaScript, Python, Rust, Java, Kotlin, C#. C++, Ruby, PHP and Elixir services are invisible (their contracts show one side only).
 - The large-scale ground truth is synthetic (generated with known answers); on real repositories, confidence scores are the honest signal, not a recall number.
 
 ## Roadmap
@@ -353,14 +377,16 @@ Measured, not guessed:
 - [x] **Neo4j**: `:AFFECTS` relationships, documented and tested Cypher, read-only `cypher` MCP tool, Browser / Aura flow
 - [x] **gRPC / protobuf** contracts and generated code; HTTP servers and clients in Go, TypeScript, Python and Java, actix / rocket servers in Rust; checked on the OpenTelemetry Demo
 - [x] **Scale**: incremental contract linking, parallel parsing, OS file events, bounded initial transactions; checked at one million lines
-- [ ] Next: OpenAPI, GraphQL; C#, Kotlin; a faster first write and reopen of very large durable stores
+- [x] **Precision audit** on OpenTelemetry Demo (docs/AUDIT-OTEL.md), `blaster contracts`, interface / DI dispatch, nested payloads
+- [x] **C# and Kotlin** extractors, checked on the OTel Demo cart, accounting and fraud-detection services
+- [ ] Next: OpenAPI, GraphQL; a faster first write and reopen of very large durable stores
 
 ## Layout
 
 ```
 crates/blaster-core     schema, store, linker, impact engine (no dependencies)
 crates/blaster-relate   Relate backend + equivalence tests + benchmark
-crates/blaster-extract  tree-sitter extractors (Go, TS/TSX, Python, Rust, Java) + conformance / robustness tests
+crates/blaster-extract  tree-sitter extractors (Go, TS/TSX, Python, Rust, Java, Kotlin, C#) + conformance / robustness tests
 crates/blaster-cli      `blaster ui`, `serve` (MCP), `diff`, `index`, `watch`, `analyze`, `demo`, `bench`, `bench-e2e`
 examples/shopfront      5-language demo monorepo + ground truth
 docs/                   Neo4j guide, Cypher cookbook, benchmark report

@@ -134,6 +134,8 @@ pub fn go_publisher() -> FileFragment {
     let mut f = F::new(GO, Lang::Go, "services/orders-api/internal/events/publisher.go");
     let order = f.id(Ty, "internal/model.Order");
     f.def(Ty, "internal/events.Producer", (12, 14));
+    // interface methods are nodes: calls through the interface resolve to them
+    f.def(Meth, "internal/events.Producer.Send", (13, 13));
     let publish = f.def(Func, "internal/events.PublishOrderCreated", (18, 24));
     let topic = f.contract(NodeKind::Topic, &topic_key("orders.created"));
     f.e(publish, order, UsesType).e(publish, topic, Publishes);

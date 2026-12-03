@@ -21,6 +21,7 @@ pub enum Lang {
     Python,
     Rust,
     Java,
+    Kotlin,
     CSharp,
     Proto,
     /// Language-neutral contract nodes (endpoints, topics).
@@ -35,6 +36,7 @@ impl Lang {
             Lang::Python => "python",
             Lang::Rust => "rust",
             Lang::Java => "java",
+            Lang::Kotlin => "kotlin",
             Lang::CSharp => "csharp",
             Lang::Proto => "proto",
             Lang::Contract => "contract",
@@ -48,6 +50,7 @@ impl Lang {
             "python" | "py" => Lang::Python,
             "rust" | "rs" => Lang::Rust,
             "java" => Lang::Java,
+            "kotlin" | "kt" => Lang::Kotlin,
             "csharp" | "cs" => Lang::CSharp,
             "proto" => Lang::Proto,
             "contract" => Lang::Contract,
@@ -333,6 +336,12 @@ impl Node {
     /// Name used on the wire (json tag, proto field name) if known.
     pub fn wire_name(&self) -> &str {
         self.props.get("wire").map(String::as_str).unwrap_or(&self.name)
+    }
+
+    /// Fields the serialiser skips (Go unexported / `json:"-"`, serde `skip`,
+    /// Java `transient` / `@JsonIgnore`) carry an empty wire name.
+    pub fn on_wire(&self) -> bool {
+        !self.wire_name().is_empty()
     }
 
     /// `service:qualified_name` – compact human label.

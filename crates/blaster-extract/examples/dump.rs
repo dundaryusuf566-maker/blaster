@@ -11,6 +11,8 @@ fn lang_for(path: &str) -> Language {
         "py" => tree_sitter_python::LANGUAGE.into(),
         "rs" => tree_sitter_rust::LANGUAGE.into(),
         "java" => tree_sitter_java::LANGUAGE.into(),
+        "cs" => tree_sitter_c_sharp::LANGUAGE.into(),
+        "kt" | "kts" => tree_sitter_kotlin_ng::LANGUAGE.into(),
         other => panic!("unsupported extension {other}"),
     }
 }

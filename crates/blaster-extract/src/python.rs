@@ -437,6 +437,30 @@ fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, class: 
             }
         }
     }
+    // local variable -> URL path (`url = f"http://{BASE}/api/cart"`)
+    let mut urls: HashMap<String, String> = HashMap::new();
+    let url_of = |urls: &HashMap<String, String>, a: Node| -> Option<String> {
+        if a.kind() == "identifier" {
+            if let Some(u) = urls.get(ctx.t(a)) {
+                return Some(u.clone());
+            }
+        }
+        ctx.url_value(a)
+    };
+    // handler expression -> (node kind, qualified name)
+    let handler_of = |h: Node| -> Option<(NodeKind, String)> {
+        match h.kind() {
+            "identifier" => {
+                let q = ctx.resolve(ctx.t(h));
+                (ctx.kind(&q) == Some(SymKind::Function)).then_some((NodeKind::Function, q))
+            }
+            "attribute" if field(h, "object").is_some_and(|o| ctx.t(o) == "self") => {
+                let mq = format!("{}.{}", class?, ctx.t(field(h, "attribute")?));
+                syms.is_callable(&mq).then_some((NodeKind::Method, mq))
+            }
+            _ => None,
+        }
+    };
     let mut nodes = Vec::new();
     walk(f, &mut |n| {
         // Do not descend into nested defs/classes: they are separate scopes.
@@ -464,6 +488,9 @@ fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, class: 
                 let (Some(l), Some(r)) = (field(n, "left"), field(n, "right")) else { continue };
                 if l.kind() != "identifier" {
                     continue;
+                }
+                if let Some(u) = url_of(&urls, r) {
+                    urls.insert(ctx.t(l).to_string(), u);
                 }
                 let t = field(n, "type").and_then(|t| ctx.known_type(t)).or_else(|| {
                     if r.kind() != "call" {
@@ -514,7 +541,7 @@ fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, class: 
                         // HTTP client: requests.get(url), self.client.post(url), session.put(…)
                         let receiver = ctx.t(obj).rsplit('.').next().unwrap_or("");
                         if HTTP_VERBS.contains(&m) && HTTP_CLIENTS.contains(&receiver) {
-                            if let Some(url) = args.first().and_then(|a| ctx.url_value(*a)) {
+                            if let Some(url) = args.first().and_then(|a| url_of(&urls, *a)) {
                                 let ep = em.contract(NodeKind::Endpoint, &endpoint_key(m, &url));
                                 em.edge(fid, ep, EdgeKind::Requests);
                             }
@@ -562,7 +589,44 @@ fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, class: 
                             }
                         }
                     }
+                    // `app.post("/p")(handler)`: a route registered by calling the decorator
+                    "call" => {
+                        let Some(inner) = field(func, "function").filter(|f| f.kind() == "attribute") else { continue };
+                        let verb = field(inner, "attribute").map(|a| ctx.t(a)).unwrap_or("");
+                        let inner_args: Vec<Node> = field(func, "arguments").map(named_children).unwrap_or_default();
+                        let (Some(path), Some(h)) = (inner_args.first().and_then(|a| ctx.string_value(*a)), args.first()) else { continue };
+                        if let (true, Some((kind, hq))) = (HTTP_VERBS.contains(&verb), handler_of(*h)) {
+                            let ep = em.contract(NodeKind::Endpoint, &endpoint_key(verb, &path));
+                            let hid = em.id(kind, &hq);
+                            em.edge(hid, ep, EdgeKind::Exposes);
+                        }
+                    }
                     _ => {}
+                }
+                // FastAPI `app.add_api_route("/p", h, methods=[…])`, Flask `app.add_url_rule("/p", view_func=h, methods=[…])`
+                if let Some(m) = field(func, "attribute").map(|a| ctx.t(a)).filter(|m| matches!(*m, "add_api_route" | "add_url_rule")) {
+                    let kw = |k: &str| {
+                        args.iter()
+                            .filter(|a| a.kind() == "keyword_argument")
+                            .find(|a| field(**a, "name").is_some_and(|x| ctx.t(x) == k))
+                            .and_then(|a| field(*a, "value"))
+                    };
+                    let positional: Vec<Node> = args.iter().copied().filter(|a| a.kind() != "keyword_argument").collect();
+                    let handler = if m == "add_api_route" {
+                        positional.get(1).copied().or_else(|| kw("endpoint"))
+                    } else {
+                        kw("view_func").or_else(|| positional.get(2).copied())
+                    };
+                    if let (Some(path), Some((kind, hq))) = (positional.first().and_then(|a| ctx.string_value(*a)), handler.and_then(handler_of)) {
+                        let methods: Vec<String> =
+                            kw("methods").map(|l| named_children(l).into_iter().filter_map(|x| ctx.string_value(x)).collect()).unwrap_or_default();
+                        let methods = if methods.is_empty() { vec!["GET".to_string()] } else { methods };
+                        let hid = em.id(kind, &hq);
+                        for verb in methods {
+                            let ep = em.contract(NodeKind::Endpoint, &endpoint_key(&verb, &path));
+                            em.edge(hid, ep, EdgeKind::Exposes);
+                        }
+                    }
                 }
             }
             "attribute" => {

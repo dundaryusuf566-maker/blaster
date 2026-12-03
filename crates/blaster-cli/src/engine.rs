@@ -198,7 +198,11 @@ impl Engine {
         let mut writes = 0;
         let store = match store_path {
             Some(p) => {
+                let t_open = Instant::now();
                 let mut r = RelateStore::open(p).map_err(|e| format!("open relate store {p}: {e}"))?;
+                if std::env::var_os("BLASTER_TRACE").is_some() {
+                    eprintln!("[engine] relate open {:?}, parse before it {:.1} s", t_open.elapsed(), parse_us as f64 / 1e6);
+                }
                 // Drop files that disappeared while we were not running.
                 let live: BTreeSet<&String> = files.iter().collect();
                 // From the hydrated mirror: no query round trips.

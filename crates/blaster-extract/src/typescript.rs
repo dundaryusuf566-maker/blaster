@@ -316,6 +316,9 @@ pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &
                     let Some(mn) = field(m, "name") else { continue };
                     let fq = format!("{q}.{}", unquote(ctx.t(mn)));
                     let fid = em.field(tid, &fq, line(m), None, ctx.t(m));
+                    if generated {
+                        em.mark(fid, "generated", "protobuf");
+                    }
                     for ti in descendants_of_kind(m, "type_identifier") {
                         let r = ctx.resolve(ctx.t(ti));
                         if ctx.is(&r, &[SymKind::Type]) {
@@ -376,17 +379,42 @@ fn is_callee(n: Node) -> bool {
 }
 
 /// `/api/orders/${id}` from a string or template literal.
+/// URL path of an expression: literal, constant, or template string whose
+/// substitutions are resolved when they are string constants. A leading
+/// unknown part (a base URL such as `${API_ADDR}`) is dropped; other unknown
+/// parts become `{p}`.
 fn url_of(ctx: &Ctx, n: Node) -> Option<String> {
+    let konst = |e: Node| -> Option<String> {
+        let id = named_children(e).into_iter().next().filter(|x| x.kind() == "identifier")?;
+        ctx.syms?.const_str(&ctx.resolve(ctx.t(id))).map(str::to_string)
+    };
     let raw = match n.kind() {
         "string" => unquote(ctx.t(n)).to_string(),
-        "template_string" => children(n)
-            .into_iter()
-            .map(|c| match c.kind() {
-                "string_fragment" => ctx.t(c).to_string(),
-                "template_substitution" => format!("${{{}}}", ctx.t(c).trim_start_matches("${").trim_end_matches('}')),
-                _ => String::new(),
-            })
-            .collect(),
+        "template_string" => {
+            let mut out = String::new();
+            let mut any_text = false;
+            for c in children(n) {
+                match c.kind() {
+                    "string_fragment" => {
+                        out.push_str(ctx.t(c));
+                        any_text = true;
+                    }
+                    "template_substitution" => match konst(c) {
+                        Some(v) => {
+                            out.push_str(&v);
+                            any_text = true;
+                        }
+                        None if out.is_empty() => {}
+                        None => out.push_str("{p}"),
+                    },
+                    _ => {}
+                }
+            }
+            if !any_text {
+                return None;
+            }
+            out
+        }
         "identifier" => ctx.syms?.const_str(&ctx.resolve(ctx.t(n)))?.to_string(),
         _ => return None,
     };
@@ -479,53 +507,73 @@ fn analyze_fn(ctx: &Ctx, em: &mut Emit, f: Node, fid: NodeId, own: &str, class: 
             "call_expression" => {
                 let Some(func) = field(n, "function") else { continue };
                 let args: Vec<Node> = field(n, "arguments").map(named_children).unwrap_or_default();
-                match func.kind() {
-                    "identifier" => {
-                        let name = ctx.t(func);
-                        let q = ctx.resolve(name);
-                        if q != own && ctx.is(&q, &[SymKind::Function, SymKind::Method]) {
-                            let id = em.id(NodeKind::Function, &q);
-                            em.edge(fid, id, EdgeKind::Calls);
-                        }
-                        if name == "fetch" {
-                            if let Some(url) = args.first().and_then(|a| url_of(ctx, *a)) {
-                                let method = args
-                                    .get(1)
-                                    .filter(|o| o.kind() == "object")
-                                    .and_then(|o| {
-                                        named_children(*o).into_iter().filter(|p| p.kind() == "pair").find_map(|p| {
-                                            let k = unquote(ctx.t(field(p, "key")?));
-                                            let v = field(p, "value")?;
-                                            (k == "method").then(|| unquote(ctx.t(v)).to_ascii_uppercase())
-                                        })
+                if func.kind() == "identifier" {
+                    let name = ctx.t(func);
+                    let q = ctx.resolve(name);
+                    if q != own && ctx.is(&q, &[SymKind::Function, SymKind::Method]) {
+                        let id = em.id(NodeKind::Function, &q);
+                        em.edge(fid, id, EdgeKind::Calls);
+                    }
+                    if name == "fetch" {
+                        if let Some(url) = args.first().and_then(|a| url_of(ctx, *a)) {
+                            let method = args
+                                .get(1)
+                                .filter(|o| o.kind() == "object")
+                                .and_then(|o| {
+                                    named_children(*o).into_iter().filter(|p| p.kind() == "pair").find_map(|p| {
+                                        let k = unquote(ctx.t(field(p, "key")?));
+                                        let v = field(p, "value")?;
+                                        (k == "method").then(|| unquote(ctx.t(v)).to_ascii_uppercase())
                                     })
-                                    .unwrap_or_else(|| "GET".into());
-                                requests.push((method, url));
+                                })
+                                .unwrap_or_else(|| "GET".into());
+                            requests.push((method, url));
+                        }
+                    }
+                }
+                // `request({ url: `${basePath}/cart`, method: 'POST' })`, `axios({ url, method })`
+                // `cy.request('POST', '/api/cart', body)`, `http.request('GET', url)`
+                if let (Some(m), Some(u)) = (args.first().filter(|a| a.kind() == "string"), args.get(1)) {
+                    let verb = unquote(ctx.t(*m)).to_ascii_uppercase();
+                    if ["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&verb.as_str()) && ctx.t(func).ends_with("request") {
+                        if let Some(url) = url_of(ctx, *u) {
+                            requests.push((verb, url));
+                        }
+                    }
+                }
+                if let Some(obj) = args.first().filter(|o| o.kind() == "object") {
+                    let pairs: Vec<(String, Node)> = named_children(*obj)
+                        .into_iter()
+                        .filter(|p| p.kind() == "pair")
+                        .filter_map(|p| Some((unquote(ctx.t(field(p, "key")?)).to_string(), field(p, "value")?)))
+                        .collect();
+                    let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
+                    let callee = ctx.t(func).rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                    let looks_http = get("method").is_some() || ["request", "axios", "fetch", "http", "ky"].iter().any(|h| callee.contains(h));
+                    if let (true, Some(url)) = (looks_http, get("url").and_then(|u| url_of(ctx, u))) {
+                        let method = get("method").map(|m| unquote(ctx.t(m)).to_ascii_uppercase()).unwrap_or_else(|| "GET".into());
+                        requests.push((method, url));
+                    }
+                }
+                if func.kind() == "member_expression" {
+                    let (Some(obj), Some(prop)) = (field(func, "object"), field(func, "property")) else { continue };
+                    let pname = ctx.t(prop);
+                    if let Some(rpc) = (obj.kind() == "identifier").then(|| ctx.grpc_clients.get(ctx.t(obj))).flatten().and_then(|svc| ctx.rpc(svc, pname)) {
+                        let ep = em.contract(NodeKind::Endpoint, &proto::grpc_key(&rpc));
+                        em.edge(fid, ep, EdgeKind::Requests);
+                    } else if obj.kind() == "identifier" || obj.kind() == "this" {
+                        if let Some(t) = env.get(ctx.t(obj)) {
+                            let mq = format!("{t}.{pname}");
+                            if syms.is_callable(&mq) {
+                                let id = em.id(NodeKind::Method, &mq);
+                                em.edge(fid, id, EdgeKind::Calls);
+                            }
+                        } else if HTTP_CLIENTS.contains(&ctx.t(obj)) && HTTP_VERBS.contains(&pname) {
+                            if let Some(url) = args.first().and_then(|a| url_of(ctx, *a)) {
+                                requests.push((pname.to_ascii_uppercase(), url));
                             }
                         }
                     }
-                    "member_expression" => {
-                        let (Some(obj), Some(prop)) = (field(func, "object"), field(func, "property")) else { continue };
-                        let pname = ctx.t(prop);
-                        if let Some(rpc) = (obj.kind() == "identifier").then(|| ctx.grpc_clients.get(ctx.t(obj))).flatten().and_then(|svc| ctx.rpc(svc, pname))
-                        {
-                            let ep = em.contract(NodeKind::Endpoint, &proto::grpc_key(&rpc));
-                            em.edge(fid, ep, EdgeKind::Requests);
-                        } else if obj.kind() == "identifier" || obj.kind() == "this" {
-                            if let Some(t) = env.get(ctx.t(obj)) {
-                                let mq = format!("{t}.{pname}");
-                                if syms.is_callable(&mq) {
-                                    let id = em.id(NodeKind::Method, &mq);
-                                    em.edge(fid, id, EdgeKind::Calls);
-                                }
-                            } else if HTTP_CLIENTS.contains(&ctx.t(obj)) && HTTP_VERBS.contains(&pname) {
-                                if let Some(url) = args.first().and_then(|a| url_of(ctx, *a)) {
-                                    requests.push((pname.to_ascii_uppercase(), url));
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
             "jsx_self_closing_element" | "jsx_opening_element" => {

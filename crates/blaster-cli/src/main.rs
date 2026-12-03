@@ -4,6 +4,9 @@
 //!                                               impact report for a git change set (PR mode)
 //!   blaster index <REPO> [--store graph.rl]     index once, print a report, exit (the store
 //!                                               can then be served with `relate serve`)
+//!   blaster contracts <REPO> [--format md|tsv] [--sample N] [--seed S]
+//!                                               every cross-service link with both locations
+//!                                               and its evidence (for review / audits)
 //!   blaster ui <REPO> [--store graph.rl] [--port 7878] [--poll-ms 200]
 //!                                               live web UI (graph + blast radius)
 //!   blaster serve <REPO> [--store graph.rl] [--poll-ms 200]
@@ -30,6 +33,7 @@ use std::time::Instant;
 mod diff;
 mod e2e;
 mod engine;
+mod review;
 mod serve;
 mod synth;
 mod ui;
@@ -42,6 +46,7 @@ fn main() {
         Some("serve") => serve_cmd(&args[1..]),
         Some("bench-e2e") => e2e::main(&args[1..]),
         Some("index") => index_cmd(&args[1..]),
+        Some("contracts") => review::main(&args[1..]),
         Some("diff") => diff::main(&args[1..]),
         Some("synth") => {
             let pos = positional(&args[1..]);
@@ -66,7 +71,7 @@ fn main() {
         Some("demo") => demo(&args[1..]),
         Some("bench") => bench(&args[1..]),
         _ => {
-            eprintln!("usage:\n  blaster diff [BASE] [--repo DIR] [--format md|json] [--out FILE] [--fail-on-untouched]\n  blaster index <REPO> [--store graph.rl]\n  blaster bench-e2e [--domains 12] [--edits 300] [--stores mem,relate,relate-file]\n  blaster synth <OUT_DIR> [--domains 12]\n  blaster ui <REPO> [--store graph.rl] [--port 7878] [--poll-ms 200]\n  blaster serve <REPO> [--store graph.rl] [--poll-ms 200]\n  blaster watch <REPO> [--store graph.rl] [--symbol Q] [--poll-ms 200]\n  blaster analyze <REPO> [QUALIFIED_NAME] [--min 0.2] [--store graph.rl]\n  blaster demo [QUALIFIED_NAME] [--min 0.2]\n  blaster bench [--files 2000] [--funcs 20] [--edits 500]");
+            eprintln!("usage:\n  blaster diff [BASE] [--repo DIR] [--format md|json] [--out FILE] [--fail-on-untouched]\n  blaster index <REPO> [--store graph.rl]\n  blaster contracts <REPO> [--store graph.rl] [--format md|tsv] [--sample N] [--seed S] [--only links|bridges]\n  blaster bench-e2e [--domains 12] [--edits 300] [--stores mem,relate,relate-file]\n  blaster synth <OUT_DIR> [--domains 12]\n  blaster ui <REPO> [--store graph.rl] [--port 7878] [--poll-ms 200]\n  blaster serve <REPO> [--store graph.rl] [--poll-ms 200]\n  blaster watch <REPO> [--store graph.rl] [--symbol Q] [--poll-ms 200]\n  blaster analyze <REPO> [QUALIFIED_NAME] [--min 0.2] [--store graph.rl]\n  blaster demo [QUALIFIED_NAME] [--min 0.2]\n  blaster bench [--files 2000] [--funcs 20] [--edits 500]");
             std::process::exit(2);
         }
     }

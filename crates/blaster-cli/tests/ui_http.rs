@@ -62,7 +62,7 @@ fn ui_api_and_live_events() {
     let g = get_json(&addr, "/api/graph");
     assert_eq!(g["services"].as_array().unwrap().len(), 5);
     assert_eq!(g["stats"]["bridges"], 28);
-    assert_eq!(g["nodes"].as_array().unwrap().len(), 70);
+    assert_eq!(g["nodes"].as_array().unwrap().len(), 71);
 
     let s = get_json(&addr, "/api/search?q=totl%20cents");
     assert!(s["matches"][0]["qname"].as_str().unwrap().contains("TotalCents") || s["matches"][0]["name"].as_str().unwrap().contains("total"));

@@ -145,6 +145,15 @@ impl<'a> Ctx<'a> {
     /// `com.x.Order`). In the declare pass (no symbol table) the best guess
     /// is returned; in the extract pass only types that exist.
     fn resolve_type(&self, name: &str) -> Option<String> {
+        let candidates = self.type_candidates(name);
+        match self.syms {
+            None => candidates.into_iter().next(),
+            Some(_) => candidates.into_iter().find(|c| self.known(c)),
+        }
+    }
+
+    /// Qualified names a type name can denote, most likely first.
+    fn type_candidates(&self, name: &str) -> Vec<String> {
         let (head, rest) = match name.split_once('.') {
             Some((h, r)) => (h, Some(r)),
             None => (name, None),
@@ -167,10 +176,7 @@ impl<'a> Ctx<'a> {
         if rest.is_some() {
             candidates.push(name.to_string());
         }
-        match self.syms {
-            None => candidates.into_iter().next(),
-            Some(_) => candidates.into_iter().find(|c| self.known(c)),
-        }
+        candidates
     }
 
     fn qual(&self, name: &str) -> String {
@@ -372,6 +378,22 @@ fn collect_types<'t>(ctx: &Ctx, n: Node<'t>, prefix: &str, f: &mut dyn FnMut(&st
     }
 }
 
+/// grpc-java `AbstractStub` methods that return a configured copy of the stub.
+const STUB_OPTIONS: &[&str] = &[
+    "withDeadline",
+    "withDeadlineAfter",
+    "withInterceptors",
+    "withCallCredentials",
+    "withCompression",
+    "withWaitForReady",
+    "withOption",
+    "withExecutor",
+    "withMaxInboundMessageSize",
+    "withMaxOutboundMessageSize",
+    "withOnReadyThreshold",
+    "withChannel",
+];
+
 /// A field or record component: (name, declaration node, type node, wire name).
 struct FieldDecl<'t> {
     name: String,
@@ -404,7 +426,8 @@ fn fields_of<'t>(decl: Node<'t>, src: &str) -> Vec<FieldDecl<'t>> {
         if has_keyword(fd, "static") {
             continue; // constants and static state are not part of the wire shape
         }
-        let explicit = json_property(fd, src);
+        let ignored = has_keyword(fd, "transient") || annotations(fd, src).iter().any(|(n, _)| n == "JsonIgnore");
+        let explicit = if ignored { Some(String::new()) } else { json_property(fd, src) };
         let mut c = fd.walk();
         for d in fd.children_by_field_name("declarator", &mut c) {
             let Some(n) = field(d, "name") else { continue };
@@ -442,6 +465,26 @@ pub fn declare(_svc: &Service, _file: &str, root: Node, src: &str) -> Decls {
         let mut sym = Sym::new(SymKind::Type);
         for f in fields_of(d, src) {
             sym.fields.insert(f.name.clone(), format!("{qn}.{}", f.name));
+        }
+        sym.is_abstract = d.kind() == "interface_declaration" || has_keyword(d, "abstract");
+        // extends / implements: the type names, generic arguments dropped
+        let clauses: Vec<Node> = ["superclass", "interfaces"]
+            .iter()
+            .filter_map(|f| field(d, f))
+            .chain(named_children(d).into_iter().filter(|c| matches!(c.kind(), "extends_interfaces" | "super_interfaces" | "superclass")))
+            .collect();
+        let mut seen = HashSet::new();
+        for c in clauses {
+            if !seen.insert(c.id()) {
+                continue;
+            }
+            for t in descendants_of_kind(c, "type_identifier").into_iter().chain(descendants_of_kind(c, "scoped_type_identifier")) {
+                // skip generic arguments: `implements Repo<Order>` names Repo only
+                if t.parent().is_some_and(|p| p.kind() == "type_arguments" || p.kind() == "scoped_type_identifier") {
+                    continue;
+                }
+                sym.supers.push(ctx.type_candidates(ctx.t(t)));
+            }
         }
         out.push((qn.to_string(), sym));
         for item in body_items(d) {
@@ -488,8 +531,17 @@ struct TypeCtx {
 
 /// `CartServiceGrpc.CartServiceBlockingStub` -> `CartService`.
 fn stub_service(type_text: &str) -> Option<String> {
-    let (before, after) = type_text.split_once("Grpc.")?;
-    after.ends_with("Stub").then(|| before.rsplit(['.', '<', ' ']).next().unwrap_or(before).to_string())
+    if let Some((before, after)) = type_text.split_once("Grpc.") {
+        return after.ends_with("Stub").then(|| before.rsplit(['.', '<', ' ']).next().unwrap_or(before).to_string());
+    }
+    // Imported nested class: `ProductCatalogServiceBlockingStub` (the rpc lookup
+    // that follows confirms the service exists in a .proto).
+    let simple = type_text.trim().rsplit('.').next()?;
+    ["BlockingV2Stub", "BlockingStub", "FutureStub", "CoroutineStub", "Stub"]
+        .iter()
+        .find_map(|suf| simple.strip_suffix(suf))
+        .filter(|s| s.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+        .map(str::to_string)
 }
 
 /// Proto field named by a generated accessor: `getUserId` / `getItemsList` /
@@ -564,6 +616,7 @@ pub fn extract(svc: &Service, syms: &SymbolTable, file: &str, root: Node, src: &
                 _ => continue,
             };
             let mid = em.def(NodeKind::Method, &mq, line(item), end_line(item), ctx.t(item));
+            em.dispatch(mid, syms.dispatch_to(&mq));
             analyze_method(&ctx, &mut em, item, mid, &mq, &tc, &mut contracts, &mut payloads);
         }
     }
@@ -850,7 +903,15 @@ fn analyze_method(
                         }
                     }
                     Some(obj) => {
-                        // gRPC stub call: stub.getAds(request)
+                        // gRPC stub call: stub.getAds(request), also through the stub's
+                        // copy-with methods: stub.withDeadlineAfter(…).getAds(request)
+                        let mut obj = obj;
+                        while obj.kind() == "method_invocation" && field(obj, "name").is_some_and(|n| STUB_OPTIONS.contains(&ctx.t(n))) {
+                            match field(obj, "object") {
+                                Some(o) => obj = o,
+                                None => break,
+                            }
+                        }
                         let stub_name = match obj.kind() {
                             "identifier" => Some(ctx.t(obj)),
                             "field_access" if field(obj, "object").is_some_and(|o| o.kind() == "this") => field(obj, "field").map(|f| ctx.t(f)),

@@ -42,7 +42,7 @@ pub fn discover_services(repo: &Path) -> std::io::Result<Vec<Service>> {
     let mut out = Vec::new();
     visit_dirs(repo, repo, &mut |dir, rel| {
         let has = |f: &str| dir.join(f).is_file();
-        let name = dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let name = service_name(dir);
         let svc = if has("go.mod") {
             let module = std::fs::read_to_string(dir.join("go.mod"))
                 .ok()
@@ -53,7 +53,11 @@ pub fn discover_services(repo: &Path) -> std::io::Result<Vec<Service>> {
         } else if has("pyproject.toml") || has("setup.py") || has("requirements.txt") {
             Some(Service { name, lang: Lang::Python, root: rel.to_string(), go_module: None })
         } else if has("pom.xml") || has("build.gradle") || has("build.gradle.kts") {
-            Some(Service { name, lang: Lang::Java, root: rel.to_string(), go_module: None })
+            // Kotlin when the project has Kotlin sources and no Java ones
+            let lang = if jvm_lang_is_kotlin(dir) { Lang::Kotlin } else { Lang::Java };
+            Some(Service { name, lang, root: rel.to_string(), go_module: None })
+        } else if std::fs::read_dir(dir).map(|rd| rd.filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().ends_with(".csproj"))).unwrap_or(false) {
+            Some(Service { name, lang: Lang::CSharp, root: rel.to_string(), go_module: None })
         } else if has("Cargo.toml") && std::fs::read_to_string(dir.join("Cargo.toml")).map(|s| s.contains("[package]")).unwrap_or(false) {
             Some(Service { name, lang: Lang::Rust, root: rel.to_string(), go_module: None })
         } else {
@@ -63,16 +67,58 @@ pub fn discover_services(repo: &Path) -> std::io::Result<Vec<Service>> {
             out.push(s);
         }
     })?;
-    // Deepest root first so nested services win.
-    out.sort_by(|a, b| b.root.len().cmp(&a.root.len()).then(a.root.cmp(&b.root)));
     // `.proto` files are contracts shared by every service: one pseudo-service
     // owns them wherever they are (see `Indexer::service_of`).
     let mut files = Vec::new();
     visit_files(repo, repo, &mut files)?;
+    // Code in another language than its service's manifest (a Python script
+    // in a Node project, shared code with no manifest of its own) gets an
+    // implicit service with the same root, so nothing is silently dropped.
+    let repo_name = repo.canonicalize().ok().and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string())).unwrap_or_else(|| "repo".into());
+    for f in &files {
+        let Some(lang) = lang_of_path(f).filter(|l| *l != Lang::Proto) else { continue };
+        let owner = out.iter().filter(|s| s.owns(f)).max_by_key(|s| s.root.len());
+        let (root, base) = match owner {
+            Some(o) if o.lang == lang => continue,
+            Some(o) => (o.root.clone(), o.name.clone()),
+            None => (String::new(), repo_name.clone()),
+        };
+        if out.iter().any(|s| s.root == root && s.lang == lang) {
+            continue;
+        }
+        let name = if out.iter().any(|s| s.name == base) { format!("{base}-{}", lang.as_str()) } else { base };
+        out.push(Service { name, lang, root, go_module: None });
+    }
+    // Deepest root first so nested services win.
+    out.sort_by(|a, b| b.root.len().cmp(&a.root.len()).then(a.root.cmp(&b.root)).then(a.name.cmp(&b.name)));
     if files.iter().any(|f| f.ends_with(".proto")) {
         out.push(Service { name: PROTO_SERVICE.to_string(), lang: Lang::Proto, root: String::new(), go_module: None });
     }
     Ok(out)
+}
+
+/// A service is named after its directory, unless that name says nothing
+/// (`cart/src` is `cart`, `cart/tests` is `cart-tests`).
+fn service_name(dir: &Path) -> String {
+    let name = dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let parent = dir.parent().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string());
+    match (name.as_str(), parent) {
+        ("src" | "source" | "app" | "main", Some(p)) => p,
+        ("test" | "tests", Some(p)) => format!("{p}-tests"),
+        _ => name,
+    }
+}
+
+/// A Gradle / Maven project whose sources are Kotlin (`src/main/kotlin`, or
+/// `.kt` files and no `.java` files).
+fn jvm_lang_is_kotlin(dir: &Path) -> bool {
+    if dir.join("src/main/kotlin").is_dir() && !dir.join("src/main/java").is_dir() {
+        return true;
+    }
+    let mut files = Vec::new();
+    let _ = visit_files(dir, dir, &mut files);
+    let kt = files.iter().filter(|f| f.ends_with(".kt")).count();
+    kt > 0 && !files.iter().any(|f| f.ends_with(".java"))
 }
 
 fn visit_dirs(repo: &Path, dir: &Path, f: &mut dyn FnMut(&Path, &str)) -> std::io::Result<()> {
@@ -154,6 +200,7 @@ impl Indexer {
         for (f, si, decls) in declared {
             ix.declare(si, &f, decls);
         }
+        ix.symbols.par_iter_mut().for_each(|t| t.finish());
         Ok(ix)
     }
 
@@ -182,7 +229,11 @@ impl Indexer {
         if file.ends_with(".proto") {
             return self.services.iter().position(|s| s.lang == Lang::Proto);
         }
-        self.services.iter().position(|s| s.lang != Lang::Proto && s.owns(file))
+        // The deepest service root that owns the file, in the file's language
+        // (see the implicit services in `discover_services`).
+        let lang = lang_of_path(file)?;
+        let depth = self.services.iter().filter(|s| s.lang != Lang::Proto && s.owns(file)).map(|s| s.root.len()).max()?;
+        self.services.iter().position(|s| s.lang == lang && s.root.len() == depth && s.owns(file))
     }
 
     pub fn files(&self) -> impl Iterator<Item = &String> {
@@ -227,6 +278,13 @@ impl Indexer {
             }
         }
         let decls_changed = self.declare(si, file, decls);
+        if decls_changed {
+            if self.services[si].lang == Lang::Proto {
+                self.symbols.par_iter_mut().for_each(|t| t.finish());
+            } else {
+                self.symbols[si].finish();
+            }
+        }
         let mut out = Vec::new();
         if !self.sources.contains_key(file) {
             out.push(FileFragment { file: file.to_string(), ..Default::default() });

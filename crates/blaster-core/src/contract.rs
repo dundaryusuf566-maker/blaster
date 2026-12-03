@@ -10,7 +10,7 @@
 
 use crate::model::{Confidence, Edge, EdgeKey, EdgeKind, Lang, Node, NodeId, NodeKind};
 use crate::store::{in_of_kind, out_of_kind, GraphStore, ReplaceStats};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub const LINKER_OWNER: &str = "pass:contract-linker";
 
@@ -58,6 +58,9 @@ pub fn fold_name(s: &str) -> String {
 
 /// Decide whether two payload fields refer to the same wire field.
 pub fn match_fields(a: &Node, b: &Node) -> Option<(Confidence, String)> {
+    if !a.on_wire() || !b.on_wire() {
+        return None;
+    }
     let (wa, wb) = (a.wire_name(), b.wire_name());
     if wa == wb {
         return Some((Confidence::Contract, format!("wire name `{wa}`")));
@@ -65,12 +68,17 @@ pub fn match_fields(a: &Node, b: &Node) -> Option<(Confidence, String)> {
     if fold_name(wa) == fold_name(wb) && !fold_name(wa).is_empty() {
         // Protobuf code generators map `user_id` to `userId` / `UserId`
         // deterministically: that is the contract, not a guess.
-        if a.lang == Lang::Proto || b.lang == Lang::Proto {
+        if a.lang == Lang::Proto || b.lang == Lang::Proto || (generated(a) && generated(b)) {
             return Some((Confidence::Contract, format!("protobuf field `{wa}` ~ `{wb}`")));
         }
         return Some((Confidence::Heuristic, format!("`{wa}` ~ `{wb}` (naming convention)")));
     }
     None
+}
+
+/// Code emitted by a protobuf generator (marked by the extractor).
+fn generated(n: &Node) -> bool {
+    n.props.contains_key("generated")
 }
 
 /// Re-derive every `MAPS_TO` bridge from the current graph and atomically swap
@@ -87,8 +95,13 @@ pub fn derive_bridges<S: GraphStore + ?Sized>(store: &S) -> Vec<Edge> {
     merge(contracts.flat_map(|c| bridges_for(store, &c)))
 }
 
+/// How deep bridges follow nested payload types (`order.address.zip_code`).
+const NESTED_DEPTH: usize = 3;
+
 /// Bridges contributed by one contract: fields of every pair of payload types
-/// (from different services or languages) matched by wire name.
+/// (from different services or languages) matched by wire name, and then the
+/// fields of the types those matched fields carry (nested objects, list
+/// elements), down to [`NESTED_DEPTH`].
 fn bridges_for<S: GraphStore + ?Sized>(store: &S, c: &Node) -> Vec<Edge> {
     let mut out = Vec::new();
     // Every type carried by this contract, from any service/language.
@@ -98,29 +111,74 @@ fn bridges_for<S: GraphStore + ?Sized>(store: &S, c: &Node) -> Vec<Edge> {
         out_of_kind(store, c.id, EdgeKind::Payload).into_iter().filter_map(|e| store.node(e.dst).map(|n| (n, e.confidence))).collect();
     payloads.sort_by_key(|(n, c)| (n.id, *c));
     payloads.dedup_by_key(|(n, _)| n.id);
-    let fields: Vec<Vec<Node>> = payloads.iter().map(|(t, _)| fields_of(store, t)).collect();
-
+    let mut seen: HashSet<(NodeId, NodeId)> = HashSet::new();
     for i in 0..payloads.len() {
         for j in (i + 1)..payloads.len() {
             let ((ta, ca), (tb, cb)) = (&payloads[i], &payloads[j]);
-            let payload_conf = (*ca).max(*cb);
-            // Same language + same service = same type seen twice; not a bridge.
-            if ta.lang == tb.lang && ta.service == tb.service {
-                continue;
-            }
-            for a in &fields[i] {
-                // Prefer an exact wire match over a heuristic one.
-                let best = fields[j].iter().filter_map(|b| match_fields(a, b).map(|(c, why)| (c, why, b))).min_by_key(|(c, _, _)| *c);
-                if let Some((field_conf, why, b)) = best {
-                    // Ord on Confidence: Exact < Contract < ... ; max = weakest.
-                    let conf = field_conf.max(payload_conf);
-                    let (s, d) = if a.id < b.id { (a, b) } else { (b, a) };
-                    out.push(Edge::new(s.id, d.id, EdgeKind::MapsTo, conf, LINKER_OWNER).with_evidence(format!("{} via {}", why, c.qualified_name)));
+            match_types(store, c, ta, tb, (*ca).max(*cb), "", 0, &mut seen, &mut out);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_types<S: GraphStore + ?Sized>(
+    store: &S,
+    c: &Node,
+    ta: &Node,
+    tb: &Node,
+    outer: Confidence,
+    path: &str,
+    depth: usize,
+    seen: &mut HashSet<(NodeId, NodeId)>,
+    out: &mut Vec<Edge>,
+) {
+    // Same language + same service = same type seen twice; not a bridge.
+    if ta.id == tb.id || (ta.lang == tb.lang && ta.service == tb.service) {
+        return;
+    }
+    let key = if ta.id < tb.id { (ta.id, tb.id) } else { (tb.id, ta.id) };
+    if !seen.insert(key) {
+        return;
+    }
+    let fb = fields_of(store, tb);
+    for a in fields_of(store, ta) {
+        // Prefer an exact wire match over a heuristic one.
+        let best = fb.iter().filter_map(|b| match_fields(&a, b).map(|(c, why)| (c, why, b))).min_by_key(|(c, _, _)| *c);
+        let Some((field_conf, why, b)) = best else { continue };
+        // Ord on Confidence: Exact < Contract < ... ; max = weakest.
+        let conf = field_conf.max(outer);
+        let (s, d) = if a.id < b.id { (&a, b) } else { (b, &a) };
+        let evidence = if path.is_empty() { format!("{why} via {}", c.qualified_name) } else { format!("{why} in `{path}` via {}", c.qualified_name) };
+        out.push(Edge::new(s.id, d.id, EdgeKind::MapsTo, conf, LINKER_OWNER).with_evidence(evidence));
+        if depth + 1 < NESTED_DEPTH {
+            let inner = if path.is_empty() { a.wire_name().to_string() } else { format!("{path}.{}", a.wire_name()) };
+            for xa in field_types(store, &a) {
+                for xb in field_types(store, b) {
+                    match_types(store, c, &xa, &xb, conf, &inner, depth + 1, seen, out);
                 }
             }
         }
     }
-    out
+}
+
+/// Types with fields that a field carries (its type or element type).
+fn field_types<S: GraphStore + ?Sized>(store: &S, f: &Node) -> Vec<Node> {
+    out_of_kind(store, f.id, EdgeKind::UsesType)
+        .into_iter()
+        .filter_map(|e| store.node(e.dst).map(|n| (n.id, n)))
+        .filter(|(_, t)| t.kind == NodeKind::Type && !out_of_kind(store, t.id, EdgeKind::HasField).is_empty())
+        .collect::<BTreeMap<NodeId, Node>>()
+        .into_values()
+        .collect()
+}
+
+/// Which of several bridges for the same field pair is reported: the
+/// strongest confidence, then a direct match over one found inside a nested
+/// payload, then the smallest evidence text (so the result never depends on
+/// contract order).
+fn rank(e: &Edge) -> (Confidence, bool, &Option<String>) {
+    (e.confidence, e.evidence.as_deref().is_some_and(|ev| ev.contains(" in `")), &e.evidence)
 }
 
 /// One bridge per field pair: the strongest evidence wins, ties go to the
@@ -130,7 +188,7 @@ fn merge(edges: impl IntoIterator<Item = Edge>) -> Vec<Edge> {
     for e in edges {
         let key = (e.src.0, e.dst.0);
         match out.get(&key) {
-            Some(old) if (old.confidence, &old.evidence) <= (e.confidence, &e.evidence) => {}
+            Some(old) if rank(old) <= rank(&e) => {}
             _ => {
                 out.insert(key, e);
             }
@@ -184,7 +242,7 @@ impl Linker {
             for e in bridges_for(store, &c) {
                 let k = (e.src.0, e.dst.0);
                 match mine.get(&k) {
-                    Some(old) if (old.confidence, &old.evidence) <= (e.confidence, &e.evidence) => {}
+                    Some(old) if rank(old) <= rank(&e) => {}
                     _ => {
                         mine.insert(k, e);
                     }
@@ -198,11 +256,10 @@ impl Linker {
         }
         let (mut put, mut drop) = (Vec::new(), Vec::new());
         for k in dirty {
-            let best = self.by_pair.get(&k).and_then(|cs| {
-                cs.iter()
-                    .filter_map(|c| self.per_contract.get(c).and_then(|m| m.get(&k)))
-                    .min_by(|a, b| (a.confidence, &a.evidence).cmp(&(b.confidence, &b.evidence)))
-            });
+            let best = self
+                .by_pair
+                .get(&k)
+                .and_then(|cs| cs.iter().filter_map(|c| self.per_contract.get(c).and_then(|m| m.get(&k))).min_by(|a, b| rank(a).cmp(&rank(b))));
             match (best.cloned(), self.merged.get(&k)) {
                 (Some(e), Some(old)) if *old == e => {}
                 (Some(e), _) => {
@@ -238,16 +295,39 @@ impl Linker {
                 k if k.is_contract() => {
                     out.insert(id);
                 }
-                NodeKind::Type => out.extend(in_of_kind(store, id, EdgeKind::Payload).into_iter().map(|e| e.src)),
+                NodeKind::Type => carriers(store, id, &mut out),
                 NodeKind::Field => {
                     for owner in in_of_kind(store, id, EdgeKind::HasField) {
-                        out.extend(in_of_kind(store, owner.src, EdgeKind::Payload).into_iter().map(|e| e.src));
+                        carriers(store, owner.src, &mut out);
                     }
                 }
                 _ => {}
             }
         }
         out
+    }
+}
+
+/// Contracts carrying type `t`, directly or nested inside another payload
+/// type (up to [`NESTED_DEPTH`] levels of fields).
+fn carriers<S: GraphStore + ?Sized>(store: &S, t: NodeId, out: &mut BTreeSet<NodeId>) {
+    let mut level = vec![t];
+    let mut seen: HashSet<NodeId> = HashSet::from([t]);
+    for _ in 0..NESTED_DEPTH {
+        let mut next = Vec::new();
+        for ty in level {
+            out.extend(in_of_kind(store, ty, EdgeKind::Payload).into_iter().map(|e| e.src));
+            for user in in_of_kind(store, ty, EdgeKind::UsesType) {
+                if store.node(user.src).is_some_and(|f| f.kind == NodeKind::Field) {
+                    for owner in in_of_kind(store, user.src, EdgeKind::HasField) {
+                        if seen.insert(owner.src) {
+                            next.push(owner.src);
+                        }
+                    }
+                }
+            }
+        }
+        level = next;
     }
 }
 

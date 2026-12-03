@@ -1,6 +1,7 @@
 //! # blaster-extract
 //!
-//! tree-sitter extractors (Go, TypeScript/TSX/JavaScript, Python, Rust, Java) and a
+//! tree-sitter extractors (Go, TypeScript/TSX/JavaScript, Python, Rust, Java,
+//! Kotlin, C#) and a
 //! protobuf contract parser turning source files into
 //! [`blaster_core::FileFragment`]s, in two passes per service:
 //!
@@ -14,9 +15,11 @@
 //! Output for `examples/shopfront` must equal the golden fragments in
 //! `blaster_core::demo` (see `tests/conformance.rs`).
 
+mod csharp;
 mod emit;
 mod go;
 mod java;
+mod kotlin;
 pub mod project;
 pub mod proto;
 mod python;
@@ -54,6 +57,9 @@ pub fn lang_for_path(path: &str) -> Option<(Lang, Language)> {
         "py" => (Lang::Python, tree_sitter_python::LANGUAGE.into()),
         "rs" => (Lang::Rust, tree_sitter_rust::LANGUAGE.into()),
         "java" => (Lang::Java, tree_sitter_java::LANGUAGE.into()),
+        // `.kts` files are Gradle build scripts, not service code.
+        "kt" => (Lang::Kotlin, tree_sitter_kotlin_ng::LANGUAGE.into()),
+        "cs" => (Lang::CSharp, tree_sitter_c_sharp::LANGUAGE.into()),
         _ => return None,
     })
 }
@@ -78,6 +84,8 @@ pub fn declare_file(svc: &Service, file: &str, src: &str) -> Decls {
         Lang::Python => python::declare(svc, file, root, src),
         Lang::Rust => rust_lang::declare(svc, file, root, src),
         Lang::Java => java::declare(svc, file, root, src),
+        Lang::Kotlin => kotlin::declare(svc, file, root, src),
+        Lang::CSharp => csharp::declare(svc, file, root, src),
         _ => vec![],
     }
 }
@@ -97,6 +105,8 @@ pub fn extract_file(svc: &Service, syms: &SymbolTable, file: &str, src: &str) ->
         Lang::Python => python::extract(svc, syms, file, root, src),
         Lang::Rust => rust_lang::extract(svc, syms, file, root, src),
         Lang::Java => java::extract(svc, syms, file, root, src),
+        Lang::Kotlin => kotlin::extract(svc, syms, file, root, src),
+        Lang::CSharp => csharp::extract(svc, syms, file, root, src),
         _ => FileFragment { file: file.to_string(), ..Default::default() },
     }
 }
