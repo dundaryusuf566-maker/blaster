@@ -38,7 +38,45 @@ mod serve;
 mod synth;
 mod ui;
 
+/// Windows consoles default to an OEM code page, which shows Blaster's
+/// UTF-8 output (`──`, `µs`, `…`) as mojibake. Switch the console to UTF-8
+/// for the life of the process and put the previous code page back after.
+#[cfg(windows)]
+mod console {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleOutputCP() -> u32;
+        fn SetConsoleOutputCP(code_page: u32) -> i32;
+    }
+
+    pub struct Utf8 {
+        previous: u32,
+    }
+
+    impl Utf8 {
+        pub fn enable() -> Utf8 {
+            // SAFETY: plain kernel32 calls without pointers; failure (no
+            // console attached) leaves the code page as it was.
+            let previous = unsafe { GetConsoleOutputCP() };
+            if previous != 0 && previous != 65001 {
+                unsafe { SetConsoleOutputCP(65001) };
+            }
+            Utf8 { previous }
+        }
+    }
+
+    impl Drop for Utf8 {
+        fn drop(&mut self) {
+            if self.previous != 0 && self.previous != 65001 {
+                unsafe { SetConsoleOutputCP(self.previous) };
+            }
+        }
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    let _utf8 = console::Utf8::enable();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version" | "-V" | "version") => println!("blaster {}", env!("CARGO_PKG_VERSION")),

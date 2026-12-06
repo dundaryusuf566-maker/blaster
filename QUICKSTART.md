@@ -1,14 +1,22 @@
 # Blaster quick start
 
 Blaster tells you, before you push, which code in which service and language
-breaks when you change a symbol, and why. It reads Go, TypeScript/TSX, Python,
-Rust and Java, and links services through their HTTP routes, message topics and
-JSON / serde / Jackson field names.
+breaks when you change a symbol, and why. It reads Go, TypeScript / JavaScript,
+Python, Rust, Java, Kotlin and C#, and links services through their HTTP
+routes, gRPC / protobuf, message topics and JSON field names.
+
+## 0. Get it
+
+Unzip the release archive and run it from that folder (`.\blaster.exe` on
+Windows, `./blaster` elsewhere), or put the folder on your `PATH`; in
+PowerShell, for the current window: `$env:Path += ";$PWD"`. The commands below
+assume `blaster` is on the `PATH`.
 
 ## 1. See it on the bundled example
 
 ```
 blaster analyze examples/shopfront internal/model.Order.TotalCents --min 0.8
+blaster contracts examples/shopfront          # every cross-service link, with evidence
 blaster ui examples/shopfront
 ```
 
@@ -19,7 +27,9 @@ edit and save a file under `examples/shopfront`: the map updates by itself.
 
 Blaster finds services by their manifests: `go.mod`, `package.json` /
 `tsconfig.json`, `pyproject.toml` / `setup.py` / `requirements.txt`,
-`Cargo.toml` with a `[package]`, `pom.xml` / `build.gradle(.kts)`.
+`Cargo.toml` with a `[package]`, `pom.xml` / `build.gradle(.kts)` (Java or
+Kotlin), `*.csproj`. `.proto` files anywhere in the repository are shared
+contracts.
 
 ```
 blaster ui C:\path\to\repo --store C:\path\to\repo\.blaster.rl
@@ -47,7 +57,7 @@ blaster diff origin/main            # Markdown report of what the branch breaks
 blaster diff origin/main --fail-on-untouched   # exit 1 if a must-change symbol is not in the diff
 ```
 
-In GitHub Actions, `uses: dundaryusuf566-maker/blaster@v0.1.0` posts the same report as a
+In GitHub Actions, `uses: dundaryusuf566-maker/blaster@v0.1.1` posts the same report as a
 PR comment (see `action.yml`).
 
 ## 5. Open the graph in Neo4j tools
@@ -70,5 +80,6 @@ push are in `docs/NEO4J.md` and `docs/CYPHER.md`.
 | `blaster analyze <repo> <symbol> [--min 0.2]` | one-shot blast radius |
 | `blaster diff [base] [--format md\|json] [--fail-on-untouched]` | impact of a git change set (PR mode) |
 | `blaster index <repo> --store f.rl` | index once, print a report, for Neo4j Browser / Aura |
+| `blaster contracts <repo> [--format md\|tsv] [--sample N]` | every cross-service link and field bridge, with both locations and the evidence |
 | `blaster bench-e2e [--domains 12]` | generate a ~100k-line polyglot repo and benchmark it end to end |
 | `blaster --version` | version |

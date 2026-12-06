@@ -18,7 +18,7 @@ inputs:
     description: Post (and update) a PR comment with the report.
     default: "true"
   version:
-    description: Blaster release to download (e.g. v0.1.0). Empty = build from this action's source.
+    description: Blaster release to download (e.g. v0.1.1). Empty = build from this action's source.
     default: ""
 
 outputs:

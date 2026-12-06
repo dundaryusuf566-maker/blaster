@@ -290,8 +290,20 @@ return the same 20-row blast radius as the engine.
 
 ## Install
 
-Download `blaster-<version>-windows-x64.zip` from the releases, unzip, and run
-`blaster.exe --version`. To build it yourself:
+Download the archive for your system from the
+[releases](https://github.com/dundaryusuf566-maker/blaster/releases) (Windows x64,
+Linux x86_64, macOS Apple Silicon; each with a `.sha256`). On Windows:
+
+```powershell
+Invoke-WebRequest https://github.com/dundaryusuf566-maker/blaster/releases/download/v0.1.1/blaster-0.1.1-windows-x64.zip -OutFile blaster.zip
+Expand-Archive blaster.zip -DestinationPath .
+cd blaster-0.1.1-windows-x64
+.\blaster.exe analyze examples\shopfront internal/model.Order.TotalCents --min 0.8
+$env:Path += ";$PWD"     # so that `blaster` works from any folder in this window
+```
+
+On Linux / macOS: `tar xzf blaster-*.tar.gz && cd blaster-*/ && ./blaster --version`.
+To build it yourself:
 
 ```
 powershell -ExecutionPolicy Bypass -File tools\build-release.ps1   # Windows: static CRT, smoke-tested zip in dist\
