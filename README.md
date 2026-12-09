@@ -24,6 +24,13 @@ names and gRPC / protobuf. Storage: [Relate by Neo4j](https://relatedb.ai) — t
 in-process graph DB — so the same graph opens in Neo4j Browser, answers Cypher
 and pushes to Neo4j Aura.
 
+**Relate mode: single file.** `--store graph.rl` keeps the graph in one durable
+`.rl` file next to the repository (`blaster index`, `ui`, `serve`, `watch`,
+`analyze`, `contracts`); `relate serve` and `relate push` open that same file.
+Without `--store`, Blaster runs on its own in-memory store and nothing is
+written to disk. Relate's in-memory mode (`:memory:`) is used only by the test
+suite and the benchmark.
+
 ## Why embedded, and why Neo4j
 
 Re-indexing a call graph on every save needs millisecond writes, so Blaster
