@@ -23,6 +23,8 @@ Copy-Item 'target\dist-build\dist\blaster.exe' $stage
 Copy-Item README.md, QUICKSTART.md $stage
 Copy-Item -Recurse examples (Join-Path $stage 'examples')
 Copy-Item -Recurse docs (Join-Path $stage 'docs')
+# The demo video is linked from the README; it does not need to ship in every archive.
+Remove-Item -Recurse -Force (Join-Path $stage 'docs\media') -ErrorAction SilentlyContinue
 @'
 {
   "mcpServers": {

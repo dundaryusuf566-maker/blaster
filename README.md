@@ -219,6 +219,11 @@ search a symbol and the impact spreads hop by hop across languages. Save a
 file and the map, the blast radius and a "no longer / newly affected" diff
 update by themselves.
 
+On large repositories (more than 600 symbols) picking a symbol redraws the map
+with only its blast radius, so it stays readable: on the OpenTelemetry Demo that
+is 133 of 3,089 symbols. "Show the whole map" switches back, and clicking a hit
+in the side panel flies the map to it.
+
 ![Blast radius of a Go struct field reaching TypeScript, Python and Rust](docs/ui-precise.png)
 
 The page is embedded in the binary (std-only HTTP + Server-Sent Events, no

@@ -140,6 +140,10 @@
 
   .link { fill: none; stroke: var(--bridge); stroke-width: 1.2; opacity: 0.45; }
   .link.maps { stroke-dasharray: 4 4; opacity: 0.28; }
+  /* Zoomed far out on a large map: draw only what can be seen at that size, so pan and zoom stay smooth. */
+  #map.lod .link { stroke-dasharray: none; }
+  #map.lod .row:not(.precise):not(.coarse):not(.seed) { display: none; }
+  #map.lod .row text, #map.lod .file-label, #map.lod .glyph, #map.lod .flash-ring { display: none; }
   .trace { fill: none; stroke: var(--signal); stroke-linecap: round; }
   .trace.coarse { stroke-dasharray: 5 5; }
   .trace.anim { stroke-dasharray: var(--len); stroke-dashoffset: var(--len); animation: draw 420ms ease-out forwards; }
@@ -253,7 +257,11 @@ const ROW = 20, W = 300, PAD = 14, HEAD = 46, FILE_HEAD = 20, FILE_GAP = 10, STR
 const LANG_NAME = { go: "Go", typescript: "TypeScript", python: "Python", rust: "Rust", java: "Java", kotlin: "Kotlin", csharp: "C#", proto: "Protobuf" };
 const KIND_NAME = { Function: "function", Method: "method", Type: "type", Field: "field", Endpoint: "endpoint", Topic: "topic" };
 
-const state = { graph: null, geo: null, seed: null, blast: null, prevHits: null, delta: null, showCoarse: false, activeHit: null, view: null };
+const state = { full: null, graph: null, geo: null, seed: null, blast: null, prevHits: null, delta: null, showCoarse: false, activeHit: null, view: null, fitS: 1, focus: false };
+// Above this many symbols the whole map is too dense to read at once, so a
+// selection redraws the map with only the blast radius (the user can switch back).
+const BIG = 600;
+const isBig = () => (state.full?.nodes.length ?? 0) > BIG;
 const $ = (id) => document.getElementById(id);
 const el = (tag, attrs = {}, parent) => {
   const n = document.createElementNS(NS, tag);
@@ -452,12 +460,34 @@ function fit() {
   const geo = state.geo, box = $("mapwrap").getBoundingClientRect();
   const m = 48, w = geo.width + 2 * m, h = geo.height + 2 * m;
   const s = Math.min(box.width / w, box.height / h, 1.6);
+  state.fitS = s;
   state.view = { s, x: (box.width - geo.width * s) / 2, y: Math.max(m * s, (box.height - geo.height * s) / 2) };
   applyView();
+}
+/** Smoothly bring a symbol's row into view, zooming in if the map is too small to read. */
+function flyTo(id) {
+  const p = state.geo?.pos.get(id), box = $("mapwrap").getBoundingClientRect(), a = { ...state.view };
+  if (!p) return;
+  const s = isBig() ? Math.max(a.s, 0.9) : a.s;
+  const px = a.x + (p.x + (p.w || W) / 2) * a.s, py = a.y + p.cy * a.s;
+  const inView = (!isBig() || a.s >= 0.5) && px > 40 && px < box.width - 40 && py > 60 && py < box.height - 60;
+  if (inView) return;
+  const b = { s, x: box.width / 2 - (p.x + (p.w || W) / 2) * s, y: box.height / 2 - p.cy * s };
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches, T = reduce ? 0 : 520, t0 = performance.now();
+  const ease = (u) => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
+  const step = (now) => {
+    const u = T ? Math.min(1, (now - t0) / T) : 1, e = ease(u);
+    state.view = { s: a.s + (b.s - a.s) * e, x: a.x + (b.x - a.x) * e, y: a.y + (b.y - a.y) * e };
+    applyView();
+    if (u < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
 }
 function applyView() {
   const v = state.view;
   $("viewport").setAttribute("transform", `translate(${v.x},${v.y}) scale(${v.s})`);
+  // Below this scale row text is under 4 px and unreadable anyway.
+  $("map").classList.toggle("lod", v.s < 0.3);
 }
 (function panZoom() {
   const wrap = $("mapwrap");
@@ -465,7 +495,7 @@ function applyView() {
   wrap.addEventListener("wheel", (e) => {
     e.preventDefault();
     const r = wrap.getBoundingClientRect(), v = state.view;
-    const k = Math.exp(-e.deltaY * 0.0015), ns = Math.min(3, Math.max(0.25, v.s * k));
+    const k = Math.exp(-e.deltaY * 0.0015), ns = Math.min(3, Math.max(Math.min(0.25, state.fitS * 0.8), v.s * k));
     const px = e.clientX - r.left, py = e.clientY - r.top;
     v.x = px - (px - v.x) * (ns / v.s); v.y = py - (py - v.y) * (ns / v.s); v.s = ns;
     applyView();
@@ -483,6 +513,22 @@ function applyView() {
   wrap.addEventListener("dblclick", fit);
 })();
 
+// ---------------------------------------------------------------- focus on the blast radius
+/** The selected symbol, every hit and every node on a hit's path, with the edges between them. */
+function focusGraph(b) {
+  const ids = new Set(b.seeds.map((s) => s.id));
+  for (const h of b.hits) { ids.add(h.id); for (const p of h.path) { ids.add(p.src); ids.add(p.dst); } }
+  const f = state.full, nodes = f.nodes.filter((n) => ids.has(n.id));
+  const svc = new Set(nodes.map((n) => n.service).filter(Boolean));
+  return { ...f, nodes, edges: f.edges.filter((e) => ids.has(e.src) && ids.has(e.dst)), services: f.services.filter((s) => svc.has(s.name)) };
+}
+/** Draw the whole map, or only the blast radius when focus is on. */
+function showMap() {
+  const want = state.focus && state.blast ? focusGraph(state.blast) : state.full;
+  if (want === state.full && state.graph === state.full && state.geo) return;
+  state.graph = want; state.geo = layout(want); drawMap(); fit();
+}
+
 // ---------------------------------------------------------------- report panel
 function describeNode(n) {
   const lang = LANG_NAME[n.lang] || n.lang;
@@ -494,12 +540,13 @@ function renderEmpty() {
   $("report").innerHTML = `
     <h1>What breaks if this changes?</h1>
     <p>Pick a symbol on the map or search for one. Blaster follows the change through code and across the wire contracts between services, and marks what must change with it.</p>
-    <p class="muted">Try one of these:</p>
-    <div class="examples">
-      <button data-sym="internal/model.Order.TotalCents">Order.TotalCents<span>A Go struct field sent to three other services</span></button>
-      <button data-sym="internal/http.GetOrder">GetOrder<span>A Go HTTP handler</span></button>
-      <button data-sym="internal/model.Order.CustomerID">Order.CustomerID<span>Matched by naming convention in TypeScript</span></button>
-    </div>`;
+    ${isBig() ? `<p class="muted">This repository has ${state.full.nodes.length} symbols. When you pick one, the map shows only what it affects, so it stays readable.</p>` : ""}
+    <div id="examples"></div>`;
+  const ex = [["internal/model.Order.TotalCents", "Order.TotalCents", "A Go struct field sent to three other services"],
+    ["internal/http.GetOrder", "GetOrder", "A Go HTTP handler"],
+    ["internal/model.Order.CustomerID", "Order.CustomerID", "Matched by naming convention in TypeScript"]]
+    .filter(([q]) => state.full.nodes.some((n) => n.qname === q));
+  if (ex.length) $("examples").innerHTML = `<p class="muted">Try one of these:</p><div class="examples">${ex.map(([q, n, d]) => `<button data-sym="${esc(q)}">${esc(n)}<span>${esc(d)}</span></button>`).join("")}</div>`;
   $("report").querySelectorAll("[data-sym]").forEach((b) => b.addEventListener("click", () => selectSymbol({ symbol: b.dataset.sym })));
 }
 
@@ -532,6 +579,7 @@ function renderReport() {
     <p class="summary">${b.hits.length} symbols in ${services.length} services are affected. <strong>${precise} must change</strong>, ${b.hits.length - precise} worth a look.</p>
     <div class="controls">
       <label><input type="checkbox" id="coarse" ${state.showCoarse ? "checked" : ""}> Show symbols worth a look</label>
+      ${isBig() ? `<button class="chip" id="focus">${state.focus ? "Show the whole map" : "Map only what is affected"}</button>` : ""}
       <button class="chip" id="clear">Clear</button>
     </div>
     ${delta}
@@ -550,8 +598,13 @@ function renderReport() {
       </section>`).join("")}`;
   $("coarse").addEventListener("change", (e) => { state.showCoarse = e.target.checked; renderReport(); applyBlast(false); });
   $("clear").addEventListener("click", clearSelection);
+  $("focus")?.addEventListener("click", () => { state.focus = !state.focus; showMap(); renderReport(); applyBlast(false); });
   $("report").querySelectorAll(".hit").forEach((hEl) => {
-    const toggle = () => { state.activeHit = state.activeHit === hEl.dataset.id ? null : hEl.dataset.id; renderReport(); applyBlast(false); };
+    const toggle = () => {
+      state.activeHit = state.activeHit === hEl.dataset.id ? null : hEl.dataset.id;
+      renderReport(); applyBlast(false);
+      if (state.activeHit) flyTo(state.activeHit);
+    };
     hEl.addEventListener("click", toggle);
     hEl.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
   });
@@ -559,7 +612,7 @@ function renderReport() {
 
 function clearSelection() {
   state.seed = null; state.blast = null; state.activeHit = null; state.delta = null; state.prevHits = null;
-  applyBlast(false); renderEmpty();
+  showMap(); applyBlast(false); renderEmpty();
 }
 
 async function selectSymbol(sel, { animate = true, keepDelta = false } = {}) {
@@ -574,6 +627,7 @@ async function selectSymbol(sel, { animate = true, keepDelta = false } = {}) {
     const now = new Map(b.hits.filter((h) => h.confidence >= PRECISE).map((h) => [h.id, h.name]));
     state.delta = { gone: [...before].filter(([id]) => !now.has(id)).map(([, n]) => n), added: [...now].filter(([id]) => !before.has(id)).map(([, n]) => n) };
   } else state.delta = null;
+  showMap();
   renderReport();
   applyBlast(animate);
 }
@@ -629,18 +683,19 @@ function toast(html) {
 }
 
 function renderStatus() {
-  const s = state.graph.stats;
+  const s = state.full.stats;
   $("stat-graph").innerHTML = `<strong>${s.nodes}</strong> symbols, <strong>${s.edges}</strong> edges, <strong>${s.bridges}</strong> cross-language bridges`;
-  const lu = state.graph.last_update;
+  const lu = state.full.last_update;
   $("stat-live").innerHTML = lu ? `Last save re-indexed in <strong>${lu.total_ms} ms</strong>` : `Indexed in <strong>${s.initial_ms} ms</strong>, watching for saves`;
 }
 
 async function loadGraph() {
-  state.graph = await api("/api/graph");
-  const names = state.graph.services.map((s) => s.name);
-  $("repo").textContent = `${names.length} services, ${state.graph.store}`;
-  state.geo = layout(state.graph);
-  drawMap();
+  const first = !state.full;
+  state.full = await api("/api/graph");
+  if (first) state.focus = isBig();
+  $("repo").textContent = `${state.full.services.length} services, ${state.full.store}`;
+  // A focused map is redrawn by the next selectSymbol; the whole map is redrawn here.
+  if (!(state.focus && state.blast)) { state.graph = state.full; state.geo = layout(state.graph); drawMap(); }
   renderStatus();
 }
 
@@ -653,10 +708,10 @@ function connectEvents() {
     setTimeout(() => $("stat-live").classList.remove("pulse"), 1500);
     const files = u.files.map((f) => `<code>${esc(fileName(f))}</code>`).join(", ");
     toast(`${files} saved. ${u.graph_writes} graph writes${u.bridge_writes ? `, ${u.bridge_writes} bridge changes` : ""}, ${u.total_ms} ms`);
+    if (state.seed) await selectSymbol(state.seed, { animate: false, keepDelta: true });
     for (const n of state.graph.nodes) {
       if (n.file && u.files.includes(n.file)) document.querySelector(`#map [data-id="${n.id}"]`)?.classList.add("flash");
     }
-    if (state.seed) await selectSymbol(state.seed, { animate: false, keepDelta: true });
   });
 }
 
