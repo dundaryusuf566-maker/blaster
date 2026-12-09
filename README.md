@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/dundaryusuf566-maker/blaster/actions/workflows/ci.yml/badge.svg)](https://github.com/dundaryusuf566-maker/blaster/actions/workflows/ci.yml)
 
-**Demo video (1:54):** [watch on YouTube](https://youtu.be/0QenOwihMyg) · the same file is in this repo: [docs/media/blaster-demo.mp4](docs/media/blaster-demo.mp4)
+**Demo video (1:45):** [watch on YouTube](https://youtu.be/yYkuOlY9lXU) · the same file is in this repo: [docs/media/blaster-demo.mp4](docs/media/blaster-demo.mp4)
 
-[![Blaster demo video](https://img.youtube.com/vi/0QenOwihMyg/hqdefault.jpg)](https://youtu.be/0QenOwihMyg)
+[![Blaster demo video](https://img.youtube.com/vi/yYkuOlY9lXU/hqdefault.jpg)](https://youtu.be/yYkuOlY9lXU)
 
 > *"If I change this Go struct field, which TypeScript component, which
 > Python pipeline and which Java service break?"* — answered as an exact graph
@@ -304,12 +304,15 @@ Download the archive for your system from the
 Linux x86_64, macOS Apple Silicon; each with a `.sha256`). On Windows:
 
 ```powershell
-Invoke-WebRequest https://github.com/dundaryusuf566-maker/blaster/releases/download/v0.1.1/blaster-0.1.1-windows-x64.zip -OutFile blaster.zip
+Invoke-WebRequest https://github.com/dundaryusuf566-maker/blaster/releases/download/v0.1.2/blaster-0.1.2-windows-x64.zip -OutFile blaster.zip
 Expand-Archive blaster.zip -DestinationPath .
-cd blaster-0.1.1-windows-x64
-.\blaster.exe analyze examples\shopfront internal/model.Order.TotalCents --min 0.8
-$env:Path += ";$PWD"     # so that `blaster` works from any folder in this window
+.\blaster-0.1.2-windows-x64\install.cmd    # copies blaster.exe to %LOCALAPPDATA%\Programs\Blaster and puts it on your PATH
 ```
+
+Then, in a new terminal: `blaster --version`. No administrator rights are
+needed; `install.cmd` is also what a double-click in Explorer runs, and
+`powershell -ExecutionPolicy Bypass -File install.ps1 -Uninstall` removes it
+again. Without installing, `.\blaster.exe` works from the unzipped folder.
 
 On Linux / macOS: `tar xzf blaster-*.tar.gz && cd blaster-*/ && ./blaster --version`.
 To build it yourself:

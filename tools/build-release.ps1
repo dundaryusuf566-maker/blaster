@@ -21,6 +21,7 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item 'target\dist-build\dist\blaster.exe' $stage
 Copy-Item README.md, QUICKSTART.md $stage
+Copy-Item 'tools\windows\install.ps1', 'tools\windows\install.cmd' $stage
 Copy-Item -Recurse examples (Join-Path $stage 'examples')
 Copy-Item -Recurse docs (Join-Path $stage 'docs')
 # The demo video is linked from the README; it does not need to ship in every archive.
@@ -46,7 +47,17 @@ Write-Host 'Smoke test passed (21 files, 5 languages, 28 bridges).'
 
 $zip = "dist\$name.zip"
 if (Test-Path $zip) { Remove-Item $zip }
-Compress-Archive -Path $stage -DestinationPath $zip
+# A freshly built exe can stay locked for a moment (antivirus scan right after
+# the smoke test ran it), so zipping is retried a few times before giving up.
+for ($try = 1; ; $try++) {
+  try { Compress-Archive -Path $stage -DestinationPath $zip -ErrorAction Stop; break }
+  catch {
+    if (Test-Path $zip) { Remove-Item $zip }
+    if ($try -ge 6) { throw }
+    Write-Host "zip attempt $try failed ($($_.Exception.Message.Trim())), retrying in 3 s"
+    Start-Sleep -Seconds 3
+  }
+}
 $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 "$hash  $name.zip" | Set-Content -Encoding ascii "$zip.sha256"
 $size = [math]::Round((Get-Item $zip).Length / 1MB, 1)

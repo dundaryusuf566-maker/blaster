@@ -7,10 +7,11 @@ routes, gRPC / protobuf, message topics and JSON field names.
 
 ## 0. Get it
 
-Unzip the release archive and run it from that folder (`.\blaster.exe` on
-Windows, `./blaster` elsewhere), or put the folder on your `PATH`; in
-PowerShell, for the current window: `$env:Path += ";$PWD"`. The commands below
-assume `blaster` is on the `PATH`.
+Unzip the release archive. On Windows, double-click `install.cmd` in the
+unzipped folder: it copies `blaster.exe` to `%LOCALAPPDATA%\Programs\Blaster`
+and puts it on your `PATH` (no administrator rights; open a new terminal
+afterwards). Elsewhere, run `./blaster` from the folder or put it on your
+`PATH`. The commands below assume `blaster` is on the `PATH`.
 
 ## 1. See it on the bundled example
 
@@ -57,7 +58,7 @@ blaster diff origin/main            # Markdown report of what the branch breaks
 blaster diff origin/main --fail-on-untouched   # exit 1 if a must-change symbol is not in the diff
 ```
 
-In GitHub Actions, `uses: dundaryusuf566-maker/blaster@v0.1.1` posts the same report as a
+In GitHub Actions, `uses: dundaryusuf566-maker/blaster@v0.1.2` posts the same report as a
 PR comment (see `action.yml`).
 
 ## 5. Open the graph in Neo4j tools
