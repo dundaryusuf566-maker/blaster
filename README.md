@@ -2,6 +2,10 @@
 
 [![CI](https://github.com/dundaryusuf566-maker/blaster/actions/workflows/ci.yml/badge.svg)](https://github.com/dundaryusuf566-maker/blaster/actions/workflows/ci.yml)
 
+**Demo video (1:54):** [watch on YouTube](https://youtu.be/0QenOwihMyg) · the same file is in this repo: [docs/media/blaster-demo.mp4](docs/media/blaster-demo.mp4)
+
+[![Blaster demo video](https://img.youtube.com/vi/0QenOwihMyg/hqdefault.jpg)](https://youtu.be/0QenOwihMyg)
+
 > *"If I change this Go struct field, which TypeScript component, which
 > Python pipeline and which Java service break?"* — answered as an exact graph
 > path with a confidence score, in microseconds, on the developer's own
