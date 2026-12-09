@@ -24,12 +24,27 @@ names and gRPC / protobuf. Storage: [Relate by Neo4j](https://relatedb.ai) — t
 in-process graph DB — so the same graph opens in Neo4j Browser, answers Cypher
 and pushes to Neo4j Aura.
 
-**Relate mode: single file.** `--store graph.rl` keeps the graph in one durable
+## How it uses Relate
+
+**Mode: single file.** `--store graph.rl` keeps the graph in one durable
 `.rl` file next to the repository (`blaster index`, `ui`, `serve`, `watch`,
 `analyze`, `contracts`); `relate serve` and `relate push` open that same file.
 Without `--store`, Blaster runs on its own in-memory store and nothing is
 written to disk. Relate's in-memory mode (`:memory:`) is used only by the test
 suite and the benchmark.
+
+**Why a single file.** The graph belongs to one repository and has to survive
+restarts: a `.rl` file next to the code reopens without re-indexing the whole
+repository, can be committed or copied like any other file, and is the same
+file that `relate serve` puts in Neo4j Browser and `relate push` copies to Aura.
+There is no server or data directory to run or manage.
+
+**Why embedded.** Re-indexing a call graph on every save needs millisecond writes, so Blaster
+keeps the graph **in-process** in Relate and turns every save into a *minimal
+diff* (typically 1–3 writes) — the graph is current when the agent asks.
+Because Relate speaks Bolt and Cypher, nothing is locked in, and the
+derived `:AFFECTS` relationships make the blast radius a single Cypher query
+([docs/NEO4J.md](docs/NEO4J.md), [docs/CYPHER.md](docs/CYPHER.md)).
 
 The saved graph of the bundled example is committed at
 [`examples/shopfront.rl`](examples/shopfront.rl) (71 symbols, 144 edges, 28
@@ -39,16 +54,6 @@ cross-language bridges). Query it without re-indexing:
 blaster analyze examples/shopfront internal/model.Order.TotalCents --min 0.8 --store examples/shopfront.rl
 relate serve --bolt 7687 --database examples/shopfront.rl --read-only --auth none --ws-allow-origin https://browser.neo4j.io
 ```
-
-## Why embedded, and why Neo4j
-
-Re-indexing a call graph on every save needs millisecond writes, so Blaster
-keeps the graph **in-process** in Relate and turns every save into a *minimal
-diff* (typically 1–3 writes) — the graph is current when the agent asks.
-Because Relate speaks Bolt and Cypher, nothing is locked in: `relate serve`
-puts the live store in Neo4j Browser, `relate push` copies it to Aura, and the
-derived `:AFFECTS` relationships make the blast radius a single Cypher query
-([docs/NEO4J.md](docs/NEO4J.md), [docs/CYPHER.md](docs/CYPHER.md)).
 
 ## Architecture
 
