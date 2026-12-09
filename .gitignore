@@ -1,5 +1,7 @@
 /target
 *.rl
+# The saved graph of the bundled example is committed on purpose.
+!examples/shopfront.rl
 /logs
 blaster.zip
 /vendor

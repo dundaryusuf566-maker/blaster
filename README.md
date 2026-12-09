@@ -31,6 +31,15 @@ Without `--store`, Blaster runs on its own in-memory store and nothing is
 written to disk. Relate's in-memory mode (`:memory:`) is used only by the test
 suite and the benchmark.
 
+The saved graph of the bundled example is committed at
+[`examples/shopfront.rl`](examples/shopfront.rl) (71 symbols, 144 edges, 28
+cross-language bridges). Query it without re-indexing:
+
+```
+blaster analyze examples/shopfront internal/model.Order.TotalCents --min 0.8 --store examples/shopfront.rl
+relate serve --bolt 7687 --database examples/shopfront.rl --read-only --auth none --ws-allow-origin https://browser.neo4j.io
+```
+
 ## Why embedded, and why Neo4j
 
 Re-indexing a call graph on every save needs millisecond writes, so Blaster
