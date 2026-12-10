@@ -48,11 +48,13 @@ derived `:AFFECTS` relationships make the blast radius a single Cypher query
 
 The saved graph of the bundled example is committed at
 [`examples/shopfront.rl`](examples/shopfront.rl) (71 symbols, 144 edges, 28
-cross-language bridges). Query it without re-indexing:
+cross-language bridges). Open it in Neo4j Browser as it is, or check it against
+the source: `blaster analyze` re-parses the example (well under a second) and syncs the
+file before it answers.
 
 ```
-blaster analyze examples/shopfront internal/model.Order.TotalCents --min 0.8 --store examples/shopfront.rl
 relate serve --bolt 7687 --database examples/shopfront.rl --read-only --auth none --ws-allow-origin https://browser.neo4j.io
+blaster analyze examples/shopfront internal/model.Order.TotalCents --min 0.8 --store examples/shopfront.rl
 ```
 
 ## Architecture
