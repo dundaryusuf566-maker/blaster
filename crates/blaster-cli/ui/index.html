@@ -271,7 +271,86 @@ const el = (tag, attrs = {}, parent) => {
 };
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const fileName = (f) => (f || "").split("/").pop();
-const api = (p) => fetch(p, { cache: "no-store" }).then((r) => r.json());
+const api = (p) => (SNAP ? snapApi(p) : fetch(p, { cache: "no-store" }).then((r) => r.json()));
+
+// ---------------------------------------------------------------- static snapshot
+// On GitHub Pages there is no Blaster process: the page carries the graph and the
+// blast radius of every symbol, written by tools/pages/build_pages.py from the
+// real engine. Search runs the engine's own embedding (crates/blaster-core/src/embed.rs)
+// ported line for line, so it ranks exactly as the local server does.
+const SNAP = window.BLASTER_SNAPSHOT || null;
+const snap = { graph: null, shards: new Map(), vecs: null };
+const getJson = (u) => fetch(u).then((r) => { if (!r.ok) throw new Error(`${u}: ${r.status}`); return r.json(); });
+function embTokens(s) {
+  const out = [];
+  for (const part of s.split(/[^\p{L}\p{N}]/u)) {
+    const ch = [...part]; let cur = "";
+    const up = (c) => c !== c.toLowerCase() && c === c.toUpperCase(), lo = (c) => c !== c.toUpperCase() && c === c.toLowerCase();
+    ch.forEach((c, i) => {
+      const b = i > 0 && up(c) && (lo(ch[i - 1]) || (i + 1 < ch.length && lo(ch[i + 1]) && up(ch[i - 1])));
+      if (b && cur) { out.push(cur.toLowerCase()); cur = ""; }
+      cur += c;
+    });
+    if (cur) out.push(cur.toLowerCase());
+  }
+  return out;
+}
+const FNV_OFF = 0xcbf29ce484222325n, FNV_PRIME = 0x100000001b3n, M64 = (1n << 64n) - 1n, UTF8 = new TextEncoder();
+function fnv(str) { let h = FNV_OFF; for (const b of UTF8.encode(str)) { h ^= BigInt(b); h = (h * FNV_PRIME) & M64; } return h; }
+const DIM = 128, F = Math.fround;
+function embed(text) {
+  const v = new Float32Array(DIM);
+  const add = (f, w) => { const h = fnv(f); const i = Number(h % BigInt(DIM)); v[i] = F(v[i] + ((h >> 63n) & 1n ? -w : w)); };
+  for (const t of embTokens(text)) {
+    add(`w:${t}`, 2);
+    const p = [...`^${t}$`];
+    for (let i = 0; i + 3 <= p.length; i++) add(`g:${p.slice(i, i + 3).join("")}`, 1);
+  }
+  let n = 0; for (const x of v) n = F(n + F(x * x)); n = F(Math.sqrt(n));
+  if (n > 0) for (let i = 0; i < DIM; i++) v[i] = F(v[i] / n);
+  return v;
+}
+function snapSearch(q, k = 8) {
+  const g = snap.graph;
+  if (!snap.vecs) snap.vecs = g.nodes.map((n) => embed(`${n.name} ${n.name} ${n.qname} ${n.wire ?? ""}`));
+  const qv = embed(q);
+  let all = g.nodes.map((n, i) => {
+    let d = 0; const v = snap.vecs[i]; for (let j = 0; j < DIM; j++) d = F(d + F(qv[j] * v[j]));
+    let s = Math.min(1, Math.max(0, (1 + d) / 2));
+    if (n.name === q || n.qname === q) s = 1;
+    return [n, s];
+  }).filter(([, s]) => s > 0.5 + 1e-6);
+  all.sort((a, b) => b[1] - a[1] || (a[0].qname < b[0].qname ? -1 : a[0].qname > b[0].qname ? 1 : 0) || (a[0].id < b[0].id ? -1 : 1));
+  return all.slice(0, k).map(([n, s]) => ({ ...n, score: Math.round(s * 1000) / 1000 }));
+}
+/** Rebuild the server's blast JSON from the compact snapshot (see tools/pages/build_pages.py). */
+function decodeBlast(id, enc) {
+  const g = snap.graph, N = g.nodes, { kinds, confs } = g.snapshot;
+  const seeds = (enc?.s ?? [N.findIndex((n) => n.id === id)]).map((i) => N[i]);
+  const paths = new Map(seeds.map((n) => [n.id, []]));
+  const hits = (enc?.h ?? []).map(([i, confidence, depth, parent, src, dst, kind, fwd, conf]) => {
+    const step = { src: N[src].id, dst: N[dst].id, kind: kinds[kind], forward: !!fwd, confidence: confs[conf] };
+    const path = [...paths.get(N[parent].id), step];
+    paths.set(N[i].id, path);
+    return { ...N[i], confidence, depth, path };
+  });
+  return { version: 0, seeds, hits };
+}
+async function snapApi(p) {
+  const u = new URL(p, location.href), q = u.searchParams;
+  if (!snap.graph) snap.graph = await getJson(SNAP.base + "graph.json");
+  if (u.pathname.endsWith("/api/graph")) return snap.graph;
+  if (u.pathname.endsWith("/api/search")) return { query: q.get("q"), matches: snapSearch(q.get("q") || "") };
+  if (u.pathname.endsWith("/api/blast")) {
+    let id = q.get("id");
+    if (!id) { const m = snapSearch(q.get("symbol") || "", 1)[0]; if (!m || m.score < 1) return { error: `no symbol named ${q.get("symbol")}` }; id = m.id; }
+    const key = id.slice(0, 2);
+    // Symbols whose change reaches nothing are left out of the snapshot, and so are shards with only those.
+    if (!snap.shards.has(key)) snap.shards.set(key, snap.graph.snapshot.shards.includes(key) ? await getJson(`${SNAP.base}blast/${key}.json`) : {});
+    return decodeBlast(id, snap.shards.get(key)[id]);
+  }
+  return {};
+}
 
 // ---------------------------------------------------------------- layout
 // Services sit on two banks of a "strait"; contracts (endpoints, topics) are
@@ -686,7 +765,8 @@ function renderStatus() {
   const s = state.full.stats;
   $("stat-graph").innerHTML = `<strong>${s.nodes}</strong> symbols, <strong>${s.edges}</strong> edges, <strong>${s.bridges}</strong> cross-language bridges`;
   const lu = state.full.last_update;
-  $("stat-live").innerHTML = lu ? `Last save re-indexed in <strong>${lu.total_ms} ms</strong>` : `Indexed in <strong>${s.initial_ms} ms</strong>, watching for saves`;
+  $("stat-live").innerHTML = SNAP ? `Static snapshot by <strong>blaster ${esc(SNAP.version)}</strong>: install it to watch saves live`
+    : lu ? `Last save re-indexed in <strong>${lu.total_ms} ms</strong>` : `Indexed in <strong>${s.initial_ms} ms</strong>, watching for saves`;
 }
 
 async function loadGraph() {
@@ -700,6 +780,7 @@ async function loadGraph() {
 }
 
 function connectEvents() {
+  if (SNAP) return; // a snapshot has no live process to report saves
   const es = new EventSource("/api/events");
   es.addEventListener("update", async (ev) => {
     const u = JSON.parse(ev.data);

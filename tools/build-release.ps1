@@ -26,6 +26,8 @@ Copy-Item -Recurse examples (Join-Path $stage 'examples')
 Copy-Item -Recurse docs (Join-Path $stage 'docs')
 # The demo video is linked from the README; it does not need to ship in every archive.
 Remove-Item -Recurse -Force (Join-Path $stage 'docs\media') -ErrorAction SilentlyContinue
+# The browser demo (docs/demo, docs/index.html) is served by GitHub Pages, not shipped.
+Remove-Item -Recurse -Force (Join-Path $stage 'docs\demo'), (Join-Path $stage 'docs\index.html'), (Join-Path $stage 'docs\.nojekyll') -ErrorAction SilentlyContinue
 @'
 {
   "mcpServers": {

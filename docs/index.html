@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blaster: know what breaks before you push</title>
+<meta name="description" content="A cross-language blast radius engine on Neo4j Relate. Try the live map in your browser, no install.">
+<style>
+  :root { --film:#e9edea; --grid:#cfd7d2; --ink:#1d2b3a; --soft:#55657a; --signal:#d7263d; --bridge:#2f6f8f; --card:#f7f9f8; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--film); color: var(--ink); font: 18px/1.55 "Fira Sans", "Segoe UI", system-ui, sans-serif; }
+  .grid { position: fixed; inset: 0; z-index: -1; opacity: .45; background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px); background-size: 40px 40px; }
+  main { max-width: 1080px; margin: 0 auto; padding: 56px 28px 80px; }
+  h1 { font-size: 72px; line-height: 1; margin: 0; letter-spacing: -.03em; }
+  .rule { width: 220px; height: 8px; background: var(--signal); margin: 18px 0 20px; }
+  .lead { font-size: 24px; max-width: 760px; margin: 0; }
+  h2 { font-size: 30px; margin: 56px 0 14px; letter-spacing: -.01em; }
+  p { max-width: 780px; }
+  a { color: var(--bridge); }
+  .try { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; margin-top: 28px; }
+  .card { background: var(--card); border: 2px solid var(--ink); padding: 22px 24px; text-decoration: none; color: var(--ink); display: block; }
+  .card:hover, .card:focus-visible { outline: 3px solid var(--signal); outline-offset: 2px; }
+  .card b { font-size: 24px; display: block; }
+  .card span { color: var(--soft); display: block; margin-top: 6px; }
+  .card em { font-style: normal; color: var(--signal); font-weight: 600; display: block; margin-top: 12px; }
+  .video { position: relative; aspect-ratio: 16 / 9; border: 2px solid var(--ink); background: #000; margin-top: 18px; }
+  .video iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  table { border-collapse: collapse; width: 100%; background: var(--card); border: 2px solid var(--ink); font-size: 17px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  th { background: var(--ink); color: #fff; font-weight: 600; }
+  td:first-child { font-weight: 600; white-space: nowrap; }
+  pre { background: #11161c; color: #d0d0d0; padding: 16px 18px; overflow-x: auto; font: 15px/1.6 "DejaVu Sans Mono", Consolas, monospace; border: 2px solid var(--ink); }
+  pre .c { color: #7d8590; }
+  code { font-family: "DejaVu Sans Mono", Consolas, monospace; font-size: .9em; }
+  .links { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 26px; }
+  .links a { background: var(--ink); color: #fff; padding: 10px 18px; text-decoration: none; font-weight: 600; }
+  .links a:hover, .links a:focus-visible { background: var(--signal); }
+  .note { color: var(--soft); font-size: 16px; }
+  @media (max-width: 760px) { h1 { font-size: 52px; } .try { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="grid"></div>
+<main>
+  <h1>Blaster</h1>
+  <div class="rule"></div>
+  <p class="lead">Change a field in one service and see which code breaks in every other service and language, and why. A cross-language blast radius engine on Neo4j Relate, for developers and their AI coding agents.</p>
+  <div class="links">
+    <a href="https://github.com/dundaryusuf566-maker/blaster">Code on GitHub</a>
+    <a href="https://github.com/dundaryusuf566-maker/blaster/releases/latest">Download (Windows, Linux, macOS)</a>
+    <a href="https://youtu.be/yYkuOlY9lXU">Demo video, 1:45</a>
+  </div>
+
+  <h2>Try it in your browser</h2>
+  <p>Both maps run here with nothing to install. Pick a symbol, or open one of these:</p>
+  <div class="try">
+    <a class="card" href="demo/shopfront/?symbol=internal/model.Order.TotalCents">
+      <b>A Go field across five languages</b>
+      <span>The bundled shopfront: Go, TypeScript, Python, Java and Rust services, 71 symbols.</span>
+      <em>34 symbols in 5 services, 20 must change →</em>
+    </a>
+    <a class="card" href="demo/otel/?symbol=oteldemo.OrderResult.order_id">
+      <b>A real repository: the OpenTelemetry Demo</b>
+      <span>24 services, 3,089 symbols, wired by gRPC, HTTP and Kafka. The map keeps only the blast radius.</span>
+      <em>order_id: Go → Kafka → C# and Kotlin consumers →</em>
+    </a>
+  </div>
+  <p class="note">Things to try: search with a typo (<code>totl cents</code>), click a hit in the side panel to see the path that explains it, and switch “worth a look” on and off.</p>
+
+  <h2>What is real on this page</h2>
+  <p>There is no server behind these maps. <code>tools/pages/build_pages.py</code> ran the real engine on each repository and saved its graph and the blast radius of every symbol, exactly the JSON the local map asks for. Search runs the engine's own symbol embedding, ported to the browser line for line. Before publishing, every answer was compared with the live engine: <b>3,160 of 3,160 blast radii and 18 of 18 searches identical</b>, scores included.</p>
+  <p>What needs the install: live updates when you save a file, the MCP server for coding agents, Cypher in Neo4j Browser, and your own repositories.</p>
+
+  <div class="video"><iframe src="https://www.youtube-nocookie.com/embed/yYkuOlY9lXU" title="Blaster demo video" allow="accelerometer; encrypted-media; picture-in-picture" allowfullscreen loading="lazy"></iframe></div>
+
+  <h2>Verify it yourself in five minutes</h2>
+  <p>On Windows, unzip the <a href="https://github.com/dundaryusuf566-maker/blaster/releases/latest">release</a> and double-click <code>install.cmd</code> (no administrator rights). Then, in a new terminal inside the unzipped folder:</p>
+<pre><span class="c"># the saved Relate graph of the example, opened without re-indexing</span>
+blaster analyze examples/shopfront internal/model.Order.TotalCents --min 0.8 --store examples/shopfront.rl
+<span class="c">#  → relate store examples/shopfront.rl: 71 nodes, 144 edges, 28 bridges
+#  → blast radius: 20 nodes, each with file:line and its path</span>
+
+<span class="c"># the live map: edit and save a file under examples/shopfront and watch it update</span>
+blaster ui examples/shopfront --store examples/shopfront.rl     <span class="c"># http://127.0.0.1:7878</span>
+
+<span class="c"># the same graph in Neo4j Browser (Cypher, read-only)</span>
+relate serve --bolt 7687 --database examples/shopfront.rl --read-only --auth none --ws-allow-origin https://browser.neo4j.io</pre>
+  <p class="note">Linux and macOS: <code>tar xzf blaster-*.tar.gz</code> and run <code>./blaster</code>. The MCP setup for Claude Code is one line, printed by the installer and shown in the <a href="https://github.com/dundaryusuf566-maker/blaster/blob/main/QUICKSTART.md">quick start</a>.</p>
+
+  <h2>How it uses Relate</h2>
+  <p>The graph lives in a single durable <code>.rl</code> file next to the repository, with Relate embedded in the process. Every file save becomes a minimal diff of one to three writes in that file, so the answer is current in milliseconds, and the same file opens in Neo4j Browser (<code>relate serve</code>) and copies to Aura (<code>relate push</code>). The saved graph of the example is in the repository at <a href="https://github.com/dundaryusuf566-maker/blaster/blob/main/examples/shopfront.rl"><code>examples/shopfront.rl</code></a>.</p>
+
+  <h2>Measured, not claimed</h2>
+  <table>
+    <tr><th>Claim</th><th>Number</th><th>Where to check</th></tr>
+    <tr><td>Precision on a real repo</td><td>1,159 of 1,159 cross-service claims confirmed on the OpenTelemetry Demo by an independent checker (378 links, 781 field bridges)</td><td><a href="https://github.com/dundaryusuf566-maker/blaster/blob/main/docs/AUDIT-OTEL.md">docs/AUDIT-OTEL.md</a></td></tr>
+    <tr><td>Recall on a real repo</td><td>Protobuf field bridges 770/770, gRPC servers 10/10, gRPC call sites 16/16, Kafka 1/1</td><td><a href="https://github.com/dundaryusuf566-maker/blaster/blob/main/docs/AUDIT-OTEL.md">docs/AUDIT-OTEL.md</a></td></tr>
+    <tr><td>Correctness at scale</td><td>540 of 540 expected impacts, 0 leaks; 60 services, 121k lines</td><td><code>blaster bench-e2e</code></td></tr>
+    <tr><td>Save → fresh answer</td><td>3.6 ms p50 for a body edit, 11.1 ms for a contract change, durable Relate store (Windows laptop)</td><td><a href="https://github.com/dundaryusuf566-maker/blaster/blob/main/docs/BENCHMARK.md">docs/BENCHMARK.md</a></td></tr>
+    <tr><td>One million lines</td><td>First answer in 7.1 s; the durable store completes in the background</td><td><a href="https://github.com/dundaryusuf566-maker/blaster/blob/main/docs/BENCHMARK.md">docs/BENCHMARK.md</a></td></tr>
+    <tr><td>Tests</td><td>90 tests on Windows; CI on every commit</td><td><a href="https://github.com/dundaryusuf566-maker/blaster/actions">GitHub Actions</a></td></tr>
+  </table>
+
+  <p class="note" style="margin-top:40px">Blaster was built with Claude (Claude Code) as a pair programmer. Known limits, such as languages that are not parsed yet (C++, Ruby, PHP, Elixir), are listed in the <a href="https://github.com/dundaryusuf566-maker/blaster#limits">README</a>.</p>
+</main>
+</body>
+</html>

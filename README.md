@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/dundaryusuf566-maker/blaster/actions/workflows/ci.yml/badge.svg)](https://github.com/dundaryusuf566-maker/blaster/actions/workflows/ci.yml)
 
-**Demo video (1:45):** [watch on YouTube](https://youtu.be/yYkuOlY9lXU) · the same file is in this repo: [docs/media/blaster-demo.mp4](docs/media/blaster-demo.mp4)
+**Try it in your browser, no install:** [dundaryusuf566-maker.github.io/blaster](https://dundaryusuf566-maker.github.io/blaster/) · **Demo video (1:45):** [watch on YouTube](https://youtu.be/yYkuOlY9lXU) · the same file is in this repo: [docs/media/blaster-demo.mp4](docs/media/blaster-demo.mp4)
 
 [![Blaster demo video](https://img.youtube.com/vi/yYkuOlY9lXU/hqdefault.jpg)](https://youtu.be/yYkuOlY9lXU)
 

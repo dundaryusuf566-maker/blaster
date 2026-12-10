@@ -20,6 +20,8 @@ cp target/dist-build/dist/blaster README.md QUICKSTART.md "${stage}/"
 cp -R examples docs "${stage}/"
 # The demo video is linked from the README; it does not need to ship in every archive.
 rm -rf "${stage}/docs/media"
+# The browser demo (docs/demo, docs/index.html) is served by GitHub Pages, not shipped.
+rm -rf "${stage}/docs/demo" "${stage}/docs/index.html" "${stage}/docs/.nojekyll"
 cat > "${stage}/mcp.example.json" <<'JSON'
 {
   "mcpServers": {
